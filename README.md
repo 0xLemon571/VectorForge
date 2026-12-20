@@ -1,0 +1,74 @@
+# VectorForge
+
+A vector search engine built from scratch on NumPy: vector storage, exact search,
+approximate nearest-neighbour (ANN) indexing, persistence, and a command-line interface.
+No FAISS, Annoy, hnswlib, ChromaDB, or other vector-search libraries are used.
+
+## Problem
+
+Comparing a query against every stored vector costs O(N·D) per query. ANN indexes trade a
+little accuracy for large speed gains. VectorForge implements an exact baseline and ANN
+indexes so that trade-off can be measured.
+
+## Features
+
+- Vector store with unique ids (int or str) and configurable dimension; bulk insertion
+- Cosine, Euclidean and dot-product metrics implemented from scratch
+- `FlatIndex`: exact brute-force search (baseline)
+- `IVFIndex`: inverted-file ANN index with its own k-means clustering
+- Configurable top-K; save/load to a single `.npz` file
+- CLI: `build`, `search`, `info`
+
+Not yet implemented: see `DEVELOPMENT_STATUS.md`.
+
+## Installation
+
+Requires Python 3.10+.
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+```
+
+## Usage
+
+Library:
+
+```python
+import numpy as np
+from vectorforge import VectorStore
+from vectorforge.index import IVFIndex
+
+store = VectorStore(dim=128)
+store.add_batch(list(range(10_000)), np.random.rand(10_000, 128))
+
+index = IVFIndex(metric="cosine", nlist=100, nprobe=8).build(store)
+rows, distances = index.search(np.random.rand(128), k=5)
+print(store.ids_for(rows))
+```
+
+CLI (vectors come from a `.npy` array of shape `(n, D)`):
+
+```bash
+.venv/bin/python -m vectorforge build  --vectors data.npy --index ivf --metric cosine --nlist 64 --out index.npz
+.venv/bin/python -m vectorforge search --index index.npz --id 42 -k 5 --nprobe 8
+.venv/bin/python -m vectorforge info   --index index.npz
+```
+
+## Configuration
+
+IVF parameters: `nlist` (number of clusters; more = faster scans, slower build) and
+`nprobe` (clusters scanned per query; more = higher recall, slower search).
+
+## Testing
+
+```bash
+.venv/bin/python -m pytest
+```
+
+## Troubleshooting
+
+- `ModuleNotFoundError: numpy`: run commands through `.venv/bin/python`.
+- `IVFIndex` returning fewer than `k` results: raise `nprobe`; missing slots are row `-1`.
+- Euclidean distance of a vector to itself may print ~0.004 instead of 0 (float32 rounding in
+  the matrix-multiply formulation); rankings are unaffected.

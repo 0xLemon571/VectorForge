@@ -1,0 +1,95 @@
+"""Command-line interface (FR8): build, search, info.
+
+    python -m vectorforge build  --vectors data.npy --index ivf --metric cosine --out idx.npz
+    python -m vectorforge search --index idx.npz --id 42 -k 5
+    python -m vectorforge search --index idx.npz --query q.npy -k 5
+    python -m vectorforge info   --index idx.npz
+
+`data.npy` is a float array (n, D). Ids are the row numbers unless --ids names a
+text file with one id per line.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from vectorforge.index import FlatIndex, IVFIndex
+from vectorforge.persistence import load_index, save_index
+from vectorforge.store import VectorStore
+
+
+def _cmd_build(a: argparse.Namespace) -> None:
+    vectors = np.load(a.vectors, allow_pickle=False)
+    if vectors.ndim != 2:
+        raise ValueError(f"{a.vectors} must hold a 2-D array, got shape {vectors.shape}")
+    ids = Path(a.ids).read_text().split("\n")[: len(vectors)] if a.ids else list(range(len(vectors)))
+    if a.ids and len(ids) != len(vectors):
+        raise ValueError(f"{len(ids)} ids for {len(vectors)} vectors")
+    store = VectorStore(vectors.shape[1], capacity=len(vectors))
+    store.add_batch(ids, vectors)
+    index = (FlatIndex(a.metric) if a.index == "flat"
+             else IVFIndex(a.metric, nlist=a.nlist, nprobe=a.nprobe)).build(store)
+    save_index(index, a.out)
+    print(f"built {type(index).__name__} over {len(store)} vectors (dim {store.dim}) -> {a.out}")
+
+
+def _cmd_search(a: argparse.Namespace) -> None:
+    index = load_index(a.index)
+    if (a.id is None) == (a.query is None):
+        raise ValueError("give exactly one of --id or --query")
+    if a.nprobe is not None and isinstance(index, IVFIndex):
+        index.nprobe = a.nprobe
+    if a.id is not None:
+        key = int(a.id) if isinstance(index.store.ids[0], int) else a.id
+        query = index.store.get(key)
+    else:
+        query = np.load(a.query, allow_pickle=False)
+    rows, dists = index.search(query, a.k)
+    for rank, (r, d) in enumerate(zip(rows[0], dists[0]), 1):
+        if r >= 0:
+            print(f"{rank:>3}  id={index.store.ids[r]!s:<20} distance={d:.6f}")
+
+
+def _cmd_info(a: argparse.Namespace) -> None:
+    index = load_index(a.index)
+    print(f"type={type(index).__name__} metric={index.metric_name} "
+          f"vectors={len(index.store)} dim={index.store.dim} index_bytes={index.memory_bytes()}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="vectorforge", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    b = sub.add_parser("build", help="build an index from a .npy matrix")
+    b.add_argument("--vectors", required=True)
+    b.add_argument("--ids")
+    b.add_argument("--index", choices=["flat", "ivf"], default="ivf")
+    b.add_argument("--metric", choices=["euclidean", "cosine", "dot"], default="euclidean")
+    b.add_argument("--nlist", type=int, default=64)
+    b.add_argument("--nprobe", type=int, default=4)
+    b.add_argument("--out", required=True)
+    b.set_defaults(func=_cmd_build)
+    s = sub.add_parser("search", help="query a saved index")
+    s.add_argument("--index", required=True)
+    s.add_argument("--id")
+    s.add_argument("--query")
+    s.add_argument("-k", type=int, default=10)
+    s.add_argument("--nprobe", type=int, help="override nprobe for IVF")
+    s.set_defaults(func=_cmd_search)
+    i = sub.add_parser("info", help="describe a saved index")
+    i.add_argument("--index", required=True)
+    i.set_defaults(func=_cmd_info)
+    args = p.parse_args(argv)
+    try:
+        args.func(args)
+    except (ValueError, KeyError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
