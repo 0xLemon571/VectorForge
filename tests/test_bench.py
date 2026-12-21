@@ -1,0 +1,95 @@
+import csv
+import json
+
+import numpy as np
+import pytest
+
+from bench.datasets import make_dataset
+from bench.evaluate import build_store, ground_truth, measure_search, recall_at_k
+from bench.run import main, save_results, sweep
+
+
+def test_recall_perfect_partial_and_padding():
+    exact = np.array([[0, 1, 2, 3], [4, 5, 6, 7]])
+    assert recall_at_k(exact, exact) == 1.0
+    half = np.array([[0, 1, 9, 8], [4, 5, 6, 7]])  # query 0: 2/4, query 1: 4/4
+    assert recall_at_k(exact, half) == pytest.approx(0.75)
+    padded = np.array([[0, -1, -1, -1], [-1, -1, -1, -1]])  # -1 is padding, never a hit
+    assert recall_at_k(exact, padded) == pytest.approx(1 / 8)
+    order_free = exact[:, ::-1]
+    assert recall_at_k(exact, order_free) == 1.0  # recall ignores ordering
+    with pytest.raises(ValueError):
+        recall_at_k(exact, exact[:1])
+
+
+@pytest.mark.parametrize("kind", ["clustered", "gaussian"])
+def test_dataset_reproducible_and_well_formed(kind):
+    a, b = make_dataset(kind, 500, 16, 20, seed=3), make_dataset(kind, 500, 16, 20, seed=3)
+    np.testing.assert_array_equal(a.base, b.base)
+    np.testing.assert_array_equal(a.queries, b.queries)
+    assert a.base.shape == (500, 16) and a.queries.shape == (20, 16)
+    assert a.base.dtype == a.queries.dtype == np.float32
+    assert not np.array_equal(a.base, make_dataset(kind, 500, 16, 20, seed=4).base)
+    # queries are fresh samples, never copies of stored vectors
+    assert not any((a.base == q).all(axis=1).any() for q in a.queries)
+
+
+def test_dataset_validation():
+    with pytest.raises(ValueError):
+        make_dataset("uniform", 10, 4)
+    with pytest.raises(ValueError):
+        make_dataset("gaussian", 0, 4)
+
+
+def test_ground_truth_matches_naive_argsort():
+    d = make_dataset("gaussian", 300, 8, 10, seed=1)
+    truth = ground_truth(build_store(d.base), d.queries, 5, "euclidean")
+    naive = np.argsort(((d.queries[:, None, :] - d.base[None]) ** 2).sum(-1), axis=1)[:, :5]
+    np.testing.assert_array_equal(truth, naive)
+
+
+def test_measure_search_one_result_row_per_query():
+    from vectorforge.index import FlatIndex
+    d = make_dataset("gaussian", 200, 8, 12, seed=0)
+    index = FlatIndex().build(build_store(d.base))
+    times, rows = measure_search(index, d.queries, 3)
+    assert times.shape == (12,) and (times > 0).all() and rows.shape == (12, 3)
+
+
+def test_sweep_rows_and_invariants():
+    rows = sweep("clustered", 2000, 16, "ivf", "euclidean", 5, {"nlist": [8, 16]}, {"nprobe": [1, 16]},
+                 n_queries=30)
+    assert [r["algo"] for r in rows] == ["flat"] + ["ivf"] * 4
+    flat, ivf = rows[0], rows[1:]
+    assert flat["recall"] == 1.0 and flat["speedup"] == 1.0
+    assert all(0.0 <= r["recall"] <= 1.0 for r in rows)
+    # nprobe=16 with nlist=16 probes every list -> must be exact
+    full = [r for r in ivf if r["nlist"] == 16 and r["nprobe"] == 16][0]
+    assert full["recall"] == 1.0
+    # rows sharing one build report the same build time; index memory is positive
+    same = [r["build_s"] for r in ivf if r["nlist"] == 8]
+    assert same[0] == same[1] and all(r["index_mb"] > 0 for r in ivf)
+    assert flat["index_mb"] == 0 and flat["total_mb"] == flat["vectors_mb"]
+
+
+def test_sweep_validates_params_and_clamps_k():
+    with pytest.raises(ValueError):
+        sweep("clustered", 100, 4, "hnsw", "euclidean", 5, {}, {})
+    with pytest.raises(ValueError):
+        sweep("clustered", 100, 4, "ivf", "euclidean", 5, {}, {"nprobe": [1]})  # missing nlist
+    rows = sweep("gaussian", 20, 4, "flat", "euclidean", 50, {}, {}, n_queries=3)
+    assert rows[0]["k"] == 20  # k cannot exceed the dataset size
+
+
+def test_save_results_and_cli(tmp_path):
+    rows = [{"a": 1, "x": 2.0}, {"a": 2, "y": 3.0}]
+    jp, cp = save_results(rows, tmp_path / "sub" / "r", {"cfg": 1})
+    data = json.loads(jp.read_text())
+    assert data["rows"] == rows and data["config"] == {"cfg": 1} and "numpy" in data["environment"]
+    with open(cp) as f:
+        assert next(csv.reader(f)) == ["a", "x", "y"]  # union of keys
+
+    out = tmp_path / "cli"
+    assert main(["--sizes", "300", "--dim", "8", "--queries", "10", "--nlist", "4", "--nprobe", "1", "4",
+                 "--out", str(out)]) == 0
+    assert len(json.loads(out.with_suffix(".json").read_text())["rows"]) == 3

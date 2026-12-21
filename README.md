@@ -60,6 +60,18 @@ CLI (vectors come from a `.npy` array of shape `(n, D)`):
 IVF parameters: `nlist` (number of clusters; more = faster scans, slower build) and
 `nprobe` (clusters scanned per query; more = higher recall, slower search).
 
+## Benchmarking
+
+Compare an index against brute force (recall@K, latency, build time, memory, speedup):
+
+```bash
+.venv/bin/python -m bench.run --kind clustered --sizes 1000 10000 --dim 128 \
+    --algo ivf --nlist 32 100 --nprobe 1 2 4 8 --out bench/results/ivf_clustered
+```
+
+Writes `bench/results/ivf_clustered.json` and `.csv`. Datasets are synthetic and seeded
+(`--kind clustered|gaussian`, `--seed`), so recall is reproducible; latency varies slightly per run.
+
 ## Testing
 
 ```bash
