@@ -2,7 +2,7 @@
 
 Covers: architecture, algorithms, design decisions, complexity analysis, limitations.
 Status of this document: describes what is implemented today (store, metrics, flat, k-means,
-IVF, persistence, CLI, benchmark harness). New algorithms are added here as they land.
+IVF, persistence, CLI, benchmark harness, IVF benchmark results). New algorithms are added here as they land.
 
 Notation: N stored vectors, D dimensions, Q queries, K results per query,
 L = `nlist`, P = `nprobe`.
@@ -36,7 +36,8 @@ vectorforge/        library package
     kmeans.py       kmeans(), assign() (depends on metrics)
     ivf.py          IVFIndex (depends on base, kmeans, topk)
 tests/              pytest suites: test_core, test_ivf, test_persistence, test_cli, test_bench
-bench/              benchmark harness (datasets.py, evaluate.py, run.py; results/ holds outputs)
+bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py);
+                    run_day3_sweeps.sh reproduces results/ (json/csv per sweep, plots/, summary.md)
 reports/            daily study reports (not part of the library)
 ```
 
@@ -54,6 +55,8 @@ reports/            daily study reports (not part of the library)
 | `bench/datasets.py` | Seeded synthetic datasets (clustered, gaussian) |
 | `bench/evaluate.py` | Recall, latency, memory, speedup for one built index; algorithm registry |
 | `bench/run.py` | Parameter sweeps, result files, benchmark CLI |
+| `bench/plot.py` | Plots and `summary.md` generated from the result files |
+| `bench/overhead.py` | cProfile breakdown of one IVF query (small vs large N) |
 
 Dependencies point one way: `metrics`, `topk` <- `store` <- `index/*` <- `persistence` <- `cli`.
 The only external dependency is NumPy (matplotlib for plots, pytest for tests).
@@ -113,7 +116,8 @@ farthest from its centroid.
 - Speedup = brute-force mean latency / index mean latency, measured with the same protocol in the same sweep.
 - Build time: wall time of `build()`. One build serves every search-time parameter (e.g. `nprobe`), so rows sharing a build report the same build time.
 - Memory: array `nbytes` for vectors and index structures (not process RSS).
-- Datasets are seeded; queries are fresh samples, never copies of stored vectors. Recall is deterministic for a given seed; latency varies by a few percent between runs.
+- Datasets are seeded; queries are fresh samples, never copies of stored vectors. Recall is deterministic for a given seed (identical across independent runs); latency is not (see 6.4).
+- Each latency measurement is repeated (7 passes for N <= 10,000, 5 for 100,000); the reported mean is the median of the pass means.
 - Results go to `.json` (rows plus Python/NumPy/platform metadata) and `.csv`.
 
 ## 3. Design decisions
@@ -147,10 +151,10 @@ Time (distance computations dominate):
 | IVF search per query | O(L·D + P·(N/L)·D) | assumes balanced lists |
 | Save / load | O(N·D) I/O | |
 
-IVF speed-up over flat is about N / (L + P·N/L). With L ≈ √N this is roughly √N / (1 + P) for
-balanced lists. Skewed data makes some lists much longer than N/L, and cost then depends on which
-lists are probed. These are estimates from the algorithm, not measurements; measured results will
-come from the benchmark suite.
+IVF speed-up over flat in *distance computations* is about N / (L + P·N/L). With L ≈ √N this is
+roughly √N / (1 + P) for balanced lists. Skewed data makes some lists much longer than N/L, and
+cost then depends on which lists are probed. Measured latency speedups are much smaller than this
+ideal because of per-query fixed costs (section 6.3).
 
 Memory (bytes):
 
@@ -169,15 +173,94 @@ Memory (bytes):
   (observed on random 64-D data). Rankings are fine; do not rely on `distance == 0` to detect
   exact duplicates.
 - **IVF with dot product:** clusters are built with L2 distance, which does not match maximum
-  inner-product ordering. Recall for the `dot` metric can be worse than for the others at the
-  same P.
+  inner-product ordering. Measured: recall@10 at nprobe=1 was 0.759 for `dot` against 0.973 for
+  Euclidean (section 6.5).
 - **Static indexes:** IVF is built from a complete store; there is no insert or delete after
   build (planned).
 - **Python-level search loop:** IVF queries are processed one at a time in a Python loop; Flat is
-  vectorised. The code adds no threading of its own (NumPy's BLAS may).
+  vectorised. The code adds no threading of its own (NumPy's BLAS may). Profiling shows the
+  resulting per-call NumPy overhead is why IVF gives no speedup at N = 1,000 (section 6.3).
 - **List imbalance:** IVF latency depends on how evenly k-means splits the data.
 - **Everything in RAM:** store and index are loaded fully into memory; no memory-mapping.
 - **Ids** must be JSON-serialisable (int or str) to be saved.
 - **Concurrency:** the structures are not designed for concurrent mutation.
 - **Benchmarks use synthetic data only so far:** results will not transfer unchanged to real embeddings.
-- **No measured performance claims yet:** the harness exists; the sweeps and their analysis are added to this document once run.
+  Even the `overlapping` set is easier than typical embeddings; `gaussian` is the worst case.
+- **Timing noise:** reported latencies reproduce to about 5-12% (median) between independent runs, with
+  occasional outliers; speedup differences below roughly 20-30% between configurations are not
+  meaningful (section 6.4).
+- **Only IVF is benchmarked so far.** HNSW and PQ comparisons, and a memory-versus-accuracy trade-off
+  plot (IVF-Flat's index is only 1.6-8% of the vector memory, so memory barely varies), come with those algorithms.
+
+## 6. Experimental results: IVF-Flat vs brute force
+
+Setup: D = 128, Euclidean, K = 10, 200 queries per dataset, one query per call, seed 0, single machine
+(Python 3.14.6, NumPy 2.5.5, 8 CPUs, macOS arm64). Raw rows: `bench/results/ivf_<kind>_<N>.json/.csv`;
+every number below is copied from `bench/results/summary.md` (generated by `python -m bench.plot`).
+Reproduce everything with `sh bench/run_day3_sweeps.sh && python -m bench.plot`.
+Grid per N: nlist in {8..64} (1k), {16..256} (10k), {64..1024} (100k); nprobe in powers of two up to nlist.
+
+### 6.1 Speedup at a recall floor (best configuration in the grid)
+
+| Data | N | brute force ms/query | speedup at recall >= 0.90 | speedup at recall >= 0.95 |
+|---|---|---|---|---|
+| clustered | 1,000 | 0.057 | 1.02x | 1.02x |
+| clustered | 10,000 | 0.281 | 4.46x | 4.01x |
+| clustered | 100,000 | 3.327 | 17.20x | 15.67x |
+| overlapping | 1,000 | 0.059 | 1.01x | 1.01x |
+| overlapping | 10,000 | 0.295 | 4.63x | 4.02x |
+| overlapping | 100,000 | 3.297 | 13.33x | 11.94x |
+| gaussian | 1,000 | 0.062 | 0.58x | 0.56x |
+| gaussian | 10,000 | 0.309 | 0.38x | 0.38x |
+| gaussian | 100,000 | 3.240 | 0.23x | 0.23x |
+
+(0.23x means IVF was about 4x *slower* than brute force.) Plots: `bench/results/plots/`
+(`recall_vs_latency_*.png`, `recall_vs_nprobe_*.png`, `build_and_memory_vs_nlist.png`, `speedup_at_recall_0.90.png`).
+
+### 6.2 What the results show
+
+- **Speedup grows with N and depends on structure.** On clustered and overlapping data IVF reaches
+  recall >= 0.95 with 12-16x lower latency at 100,000 vectors, 4x at 10,000, and none at 1,000.
+- **`nprobe` is the accuracy/speed dial:** recall rises steeply over the first few probes and
+  saturates near 1.0 (`recall_vs_nprobe_*.png`); beyond that more probing only adds latency.
+- **Without cluster structure IVF loses.** On isotropic Gaussian data in 128-D, recall stays low until
+  a large share of the lists is scanned (N = 100,000, nlist = 256: scanning 6% of the lists gave recall
+  0.26, 25% gave 0.64, 50% gave 0.87), so reaching recall 0.9 needs scanning most of the data and the
+  best qualifying setting is slower than brute force at every size. This is the expected
+  limit of partition-based ANN in high dimensions, not a bug (probing every list returns exact results).
+- **Build time and memory:** at 100,000 vectors the index builds in 5-9 s (k-means dominates; it
+  trains on a 50,000-vector sample) and adds 0.8-1.3 MB for 48.8 MB of vectors. Index size relative to
+  the vectors is 1.6-2.6% at 100,000 and up to 8.1% at 1,000. Build time is not monotonic in nlist
+  (the number of k-means iterations until convergence varies).
+
+### 6.3 Why small N shows no speedup, and why measured speedup is below the ideal
+
+`python -m bench.overhead` profiles single-query IVF search (cProfile; shares, not absolute times, are
+meaningful, and profiling inflates call-heavy code). At N = 1,000 (nlist 16, nprobe 2) a query scans
+about 125 vectors instead of 1,000, yet roughly a third of the time is NumPy call bookkeeping
+(`take_along_axis` and helpers inside `smallest_k`, `issubdtype`), a fixed cost per call that does not
+shrink with the data. At N = 100,000 (nlist 512, nprobe 4) the idealised work drops about 77x
+(100,000 / (512 + 4 x 195)) but measured latency drops 17x; there the largest share of time (44%) is the
+body of `IVFIndex.search` itself, which includes gathering candidate rows by fancy indexing (we infer,
+but did not separately time, that this copy dominates). Both point to the per-query Python path as the
+optimisation target (planned: batched queries and a cheaper top-K for 1-D input).
+
+### 6.4 Measurement reliability
+
+Recall is deterministic: identical to the last digit across two independent full runs. Latency is not.
+Comparing the reported latency of every configuration across the two runs: median change 5% (N=1k),
+12% (10k), 5% (100k); 90th percentile 31%, 38%, 20%; worst case 378% (a 0.02 ms measurement at N=1k).
+About 15% of rows in the final run show a >50% spread between their fastest and slowest pass (the median
+reported is robust to a single bad pass). "Best speedup" picks the maximum over many noisy configurations
+and is therefore biased slightly upward. Treat differences under roughly 20-30% as noise.
+
+### 6.5 Metric comparison (overlapping data, N = 10,000, nlist = 64)
+
+| metric | recall@10 at nprobe = 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| euclidean | 0.973 | 0.994 | 1.000 | 1.000 | 1.000 |
+| cosine | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| dot | 0.759 | 0.851 | 0.906 | 0.951 | 0.997 |
+
+Dot-product search needs more probes for the same recall because clusters are formed by L2 distance,
+not inner product. (Cosine was already saturated on this dataset; it says little beyond "works".)

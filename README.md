@@ -65,12 +65,15 @@ IVF parameters: `nlist` (number of clusters; more = faster scans, slower build) 
 Compare an index against brute force (recall@K, latency, build time, memory, speedup):
 
 ```bash
-.venv/bin/python -m bench.run --kind clustered --sizes 1000 10000 --dim 128 \
-    --algo ivf --nlist 32 100 --nprobe 1 2 4 8 --out bench/results/ivf_clustered
+.venv/bin/python -m bench.run --kind overlapping --sizes 1000 10000 --dim 128 \
+    --algo ivf --nlist 32 100 --nprobe 1 2 4 8 --out bench/results/my_run
+.venv/bin/python -m bench.plot          # plots + summary.md from bench/results/ivf_*.json
+sh bench/run_day3_sweeps.sh             # re-create the stored sweeps (resumable)
 ```
 
-Writes `bench/results/ivf_clustered.json` and `.csv`. Datasets are synthetic and seeded
-(`--kind clustered|gaussian`, `--seed`), so recall is reproducible; latency varies slightly per run.
+Datasets are synthetic and seeded (`--kind clustered|overlapping|gaussian`, `--seed`), so recall is
+reproducible; latency varies slightly per run (each measurement is the median of repeated passes).
+Results and analysis: `bench/results/summary.md`, `bench/results/plots/`, and `DESIGN.md` section 6.
 
 ## Testing
 

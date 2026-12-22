@@ -3,7 +3,10 @@
 Protocols (kept identical for every algorithm so comparisons are fair):
   * Ground truth : exact top-K from FlatIndex over the same vectors/metric.
   * Latency      : queries are issued ONE AT A TIME (a single-query call each), timed with
-                   perf_counter after a short warm-up; we report mean, p50, p95 in ms.
+                   perf_counter after a short warm-up. The whole pass is repeated `repeats`
+                   times; the reported mean is the MEDIAN of the per-pass means (robust to a
+                   noisy pass), p50/p95 come from all passes pooled, and `latency_rel_range`
+                   = (max - min) / median of the pass means shows how noisy the machine was.
   * Speedup      : brute-force mean latency / this index's mean latency, same protocol.
   * Memory       : array sizes (nbytes). `vectors_mb` is the stored data, `index_mb` the extra
                    structure, `total_mb` their sum. Not process RSS.
@@ -67,14 +70,21 @@ def ground_truth(store: VectorStore, queries: np.ndarray, k: int, metric: str) -
 
 
 def evaluate(index: Index, queries: np.ndarray, truth_rows: np.ndarray, k: int,
-             flat_mean_latency_s: float | None = None) -> dict:
+             flat_mean_latency_s: float | None = None, repeats: int = 3) -> dict:
     """Search/memory metrics for an already-built index (build time is the caller's).
 
     Pass flat_mean_latency_s (the baseline's mean) to get speedup; omit it for the
     baseline itself, whose speedup is 1 by definition.
     """
-    lat, approx_rows = measure_search(index, queries, k)
-    mean = float(lat.mean())
+    if repeats < 1:
+        raise ValueError("repeats must be >= 1")
+    passes = []
+    for _ in range(repeats):
+        lat_pass, approx_rows = measure_search(index, queries, k)  # search is deterministic
+        passes.append(lat_pass)
+    pass_means = np.array([p.mean() for p in passes])
+    lat = np.concatenate(passes)
+    mean = float(np.median(pass_means))
     vectors_mb = index.store.vectors.nbytes / MB
     index_mb = index.memory_bytes() / MB
     return {
@@ -82,6 +92,7 @@ def evaluate(index: Index, queries: np.ndarray, truth_rows: np.ndarray, k: int,
         "latency_ms_mean": mean * 1e3,
         "latency_ms_p50": float(np.percentile(lat, 50)) * 1e3,
         "latency_ms_p95": float(np.percentile(lat, 95)) * 1e3,
+        "latency_rel_range": float((pass_means.max() - pass_means.min()) / mean),
         "qps": 1.0 / mean,
         "speedup": (flat_mean_latency_s / mean) if flat_mean_latency_s else 1.0,
         "vectors_mb": vectors_mb,

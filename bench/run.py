@@ -40,7 +40,7 @@ def _grid(params: dict[str, list]) -> list[dict]:
 
 def sweep(kind: str, n: int, dim: int, algo: str, metric: str, k: int,
           build_grid: dict[str, list], search_grid: dict[str, list],
-          n_queries: int = 200, seed: int = 0) -> list[dict]:
+          n_queries: int = 200, seed: int = 0, repeats: int = 3) -> list[dict]:
     """Benchmark one algorithm over a parameter grid on one dataset. Returns result rows."""
     if algo not in ALGORITHMS:
         raise ValueError(f"unknown algorithm {algo!r}; choose from {sorted(ALGORITHMS)}")
@@ -62,7 +62,7 @@ def sweep(kind: str, n: int, dim: int, algo: str, metric: str, k: int,
     t0 = time.perf_counter()
     flat.build(store)
     flat_build = time.perf_counter() - t0
-    flat_row = evaluate(flat, data.queries, truth, k)
+    flat_row = evaluate(flat, data.queries, truth, k, repeats=repeats)
     flat_mean = flat_row["latency_ms_mean"] / 1e3
     rows.append({**common, "algo": "flat", "build_s": flat_build, **flat_row})
     if algo == "flat":
@@ -74,10 +74,14 @@ def sweep(kind: str, n: int, dim: int, algo: str, metric: str, k: int,
         index.build(store)
         build_s = time.perf_counter() - t0
         for search_params in _grid(search_grid):
+            # Probing more lists than exist is the same as probing all of them: skip the
+            # duplicate of the nprobe == nlist row.
+            if algo == "ivf" and search_params["nprobe"] > build_params["nlist"]:
+                continue
             for name, value in search_params.items():
                 setattr(index, name, value)
             rows.append({**common, "algo": algo, "build_s": build_s, **build_params, **search_params,
-                         **evaluate(index, data.queries, truth, k, flat_mean)})
+                         **evaluate(index, data.queries, truth, k, flat_mean, repeats)})
     return rows
 
 
@@ -106,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--nlist", type=int, nargs="+", default=[32])
     p.add_argument("--nprobe", type=int, nargs="+", default=[1, 2, 4, 8])
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--repeats", type=int, default=3, help="timing passes per measurement (median reported)")
     p.add_argument("--out", required=True, help="output path without extension")
     a = p.parse_args(argv)
 
@@ -114,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     rows: list[dict] = []
     for n in a.sizes:
         print(f"[{a.kind} n={n} dim={a.dim}] {a.algo} ...", flush=True)
-        rows += sweep(a.kind, n, a.dim, a.algo, a.metric, a.k, build_grid, search_grid, a.queries, a.seed)
+        rows += sweep(a.kind, n, a.dim, a.algo, a.metric, a.k, build_grid, search_grid, a.queries, a.seed, a.repeats)
     json_path, csv_path = save_results(rows, a.out, vars(a))
     print(f"{len(rows)} rows -> {json_path}, {csv_path}")
     return 0
