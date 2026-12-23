@@ -5,3 +5,4 @@ __pycache__/
 .env
 results/*.npz
 .DS_Store
+app/data/

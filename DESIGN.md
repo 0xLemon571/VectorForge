@@ -2,7 +2,7 @@
 
 Covers: architecture, algorithms, design decisions, complexity analysis, limitations.
 Status of this document: describes what is implemented today (store, metrics, flat, k-means,
-IVF, persistence, CLI, benchmark harness, IVF benchmark results). New algorithms are added here as they land.
+IVF, persistence, CLI, benchmark harness, IVF benchmark results, semantic-search application ingestion). New algorithms are added here as they land.
 
 Notation: N stored vectors, D dimensions, Q queries, K results per query,
 L = `nlist`, P = `nprobe`.
@@ -19,6 +19,10 @@ vectors (.npy / arrays)
    -> store.ids_for(rows)       ->  external ids
 persistence.save_index / load_index  <->  .npz file
 cli.py drives all of the above
+
+Application (app/, sits on top of the library; the library never imports it):
+20 Newsgroups -> corpus.clean -> Embedder.encode (MiniLM, 384-d, unit length)
+   -> embeddings.npy (cache) -> VectorStore (id = doc position) -> IVFIndex("cosine") -> save_index
 ```
 
 ### Directory layout and file responsibilities
@@ -35,7 +39,9 @@ vectorforge/        library package
     flat.py         FlatIndex, exact search (depends on base, topk)
     kmeans.py       kmeans(), assign() (depends on metrics)
     ivf.py          IVFIndex (depends on base, kmeans, topk)
-tests/              pytest suites: test_core, test_ivf, test_persistence, test_cli, test_bench
+app/                semantic-search application (corpus.py, embedder.py, ingest.py); needs
+                    requirements.txt; derived files go to app/data/ (git-ignored)
+tests/              pytest suites: test_core, test_ivf, test_persistence, test_cli, test_bench, test_plot, test_app
 bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py);
                     run_day3_sweeps.sh reproduces results/ (json/csv per sweep, plots/, summary.md)
 reports/            daily study reports (not part of the library)
@@ -57,9 +63,13 @@ reports/            daily study reports (not part of the library)
 | `bench/run.py` | Parameter sweeps, result files, benchmark CLI |
 | `bench/plot.py` | Plots and `summary.md` generated from the result files |
 | `bench/overhead.py` | cProfile breakdown of one IVF query (small vs large N) |
+| `app/corpus.py` | Load 20 Newsgroups; drop short posts and duplicates; number the rest |
+| `app/embedder.py` | `Embedder` interface and the sentence-transformers implementation |
+| `app/ingest.py` | Corpus -> cached embeddings -> cosine IVF index -> files in `app/data/` |
 
 Dependencies point one way: `metrics`, `topk` <- `store` <- `index/*` <- `persistence` <- `cli`.
-The only external dependency is NumPy (matplotlib for plots, pytest for tests).
+The library's only external dependency is NumPy (matplotlib for plots, pytest for tests). `app/` additionally
+uses sentence-transformers (with torch) and scikit-learn (dataset download only), pinned in `requirements.txt`.
 
 ### Where to change what
 
@@ -74,6 +84,9 @@ The only external dependency is NumPy (matplotlib for plots, pytest for tests).
 | Benchmark protocol / metrics | `bench/evaluate.py` |
 | Which algorithms and params are swept | `ALGORITHMS` in `bench/evaluate.py` |
 | CLI commands | `cli.py` |
+| Which posts are kept / how text is cleaned | `app/corpus.py` |
+| Embedding model | `app/embedder.py` (`MODEL_NAME`); delete `app/data/embeddings.npy` afterwards |
+| Application index settings (nlist, nprobe) | `app/ingest.py` |
 
 ### Extension points
 
@@ -135,6 +148,8 @@ farthest from its centroid.
 | ANN pads missing results with row -1 / distance inf | Fixed-shape output even when P is too small | Callers must handle -1 (`ids_for` does) |
 | Own k-means, no library clustering | Required by the project spec | More code to maintain |
 | Latency measured one query per call | Matches how a service answers queries; same protocol for every algorithm | Does not show batch throughput, where Flat's matmul benefits most |
+| Application in a separate `app/` package, behind an `Embedder` interface | Library stays NumPy-only; tests run without torch; the model can be swapped | One more layer to maintain |
+| Embeddings cached in `embeddings.npy`, invalidated only on shape change | Encoding is the slow step (57 s for 17.8k posts) | Changing the model or the cleaning rules without changing the shape needs a manual delete of the cache |
 | Search-time params set on a built index | One build serves a whole sweep | Algorithms must expose such params as attributes |
 
 ## 4. Complexity analysis
@@ -184,8 +199,14 @@ Memory (bytes):
 - **Everything in RAM:** store and index are loaded fully into memory; no memory-mapping.
 - **Ids** must be JSON-serialisable (int or str) to be saved.
 - **Concurrency:** the structures are not designed for concurrent mutation.
-- **Benchmarks use synthetic data only so far:** results will not transfer unchanged to real embeddings.
-  Even the `overlapping` set is easier than typical embeddings; `gaussian` is the worst case.
+- **Section 6 benchmarks use synthetic data only:** results will not transfer unchanged to real embeddings.
+  Even the `overlapping` set is easier than typical embeddings; `gaussian` is the worst case. A first
+  measurement on real embeddings (the application, 17,825 posts, 384-d, nlist 134) needed much more probing:
+  recall@10 0.599 / 0.749 / 0.857 / 0.929 / 0.971 / 0.991 at nprobe 1 / 2 / 4 / 8 / 16 / 32 (queries were
+  indexed posts, so slightly optimistic; a held-out benchmark is still to do).
+- **Application:** the model truncates each post to its first 256 tokens, so long posts are searched by
+  their opening only; the corpus is 1990s English newsgroup text and quoted replies/signatures were
+  stripped by the loader, not by us.
 - **Timing noise:** reported latencies reproduce to about 5-12% (median) between independent runs, with
   occasional outliers; speedup differences below roughly 20-30% between configurations are not
   meaningful (section 6.4).

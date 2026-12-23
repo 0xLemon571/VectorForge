@@ -1,2 +1,11 @@
+# Engine (vectorforge/, bench/)
 numpy==2.5.5
-matplotlib==3.11.2
+matplotlib==3.11.2        # benchmark plots
+
+# Tests
+pytest==9.2.0
+
+# Semantic-search application (app/) only
+sentence-transformers==6.3.0
+torch==2.16.0
+scikit-learn==1.10.0      # used only to download 20 Newsgroups

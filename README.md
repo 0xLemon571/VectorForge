@@ -27,7 +27,7 @@ Requires Python 3.10+.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+.venv/bin/pip install -r requirements.txt
 ```
 
 ## Usage
@@ -74,6 +74,20 @@ sh bench/run_day3_sweeps.sh             # re-create the stored sweeps (resumable
 Datasets are synthetic and seeded (`--kind clustered|overlapping|gaussian`, `--seed`), so recall is
 reproducible; latency varies slightly per run (each measurement is the median of repeated passes).
 Results and analysis: `bench/results/summary.md`, `bench/results/plots/`, and `DESIGN.md` section 6.
+
+## Application: semantic search over 20 Newsgroups
+
+`app/` is a demo built on the engine: it embeds ~17.8k newsgroup posts with
+`all-MiniLM-L6-v2` (384-d), stores them in a cosine `IVFIndex`, and saves everything to `app/data/`.
+It uses sentence-transformers (with torch) and scikit-learn, which are in `requirements.txt`; the engine itself needs only NumPy.
+
+```bash
+.venv/bin/python -m app.ingest              # download, embed, build and save (about 1-2 minutes)
+.venv/bin/python -m app.ingest --limit 500  # quick trial on the first 500 posts
+```
+
+Posts shorter than 50 characters and exact duplicates are dropped; the model truncates each post to
+its first 256 tokens. The search interface is added in the next step of development.
 
 ## Testing
 

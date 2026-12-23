@@ -2,17 +2,18 @@
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+.venv/bin/pip install -r requirements.txt
 .venv/bin/python -m pytest                                # all tests
 .venv/bin/python -m pytest tests/test_ivf.py -k recall    # one test
 .venv/bin/python -m vectorforge --help                    # CLI
 .venv/bin/python -m bench.run --help                      # benchmark harness
 .venv/bin/python -m bench.plot                            # plots + summary from bench/results
 .venv/bin/python -m bench.overhead                        # per-query IVF profile
+.venv/bin/python -m app.ingest                            # build the search index into app/data/
 ```
 
 Conventions: metrics return distances (smaller = better); indexes return store rows;
 new index types need tests against `FlatIndex` as ground truth, a persistence entry, and a line
 in the `ALGORITHMS` registry in `bench/evaluate.py` so they can be benchmarked.
-Dependencies are pinned in `requirements*.txt`; add new ones only when necessary.
+Dependencies are pinned in `requirements.txt` (one file; sections for engine, tests, app); add new ones only when necessary.
 Debugging ANN quality: compare against `FlatIndex` and compute recall, never eyeball.
