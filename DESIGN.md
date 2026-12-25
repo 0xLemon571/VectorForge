@@ -42,9 +42,11 @@ vectorforge/        library package
     ivf.py          IVFIndex (depends on base, kmeans, topk)
 app/                semantic-search application (corpus, embedder, ingest, search, evaluate, __main__); needs
                     requirements.txt; derived files go to app/data/ (git-ignored)
-tests/              pytest suites: test_core, test_ivf, test_persistence, test_cli, test_bench, test_plot, test_app, test_app_search
-bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py);
-                    run_day3_sweeps.sh reproduces results/ (json/csv per sweep, plots/, summary.md)
+tests/              pytest suites: test_core, test_ivf, test_optimisations, test_persistence, test_cli, test_bench,
+                    test_plot, test_app, test_app_search (app_helpers.py holds the fake embedder they share)
+bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py, optimise.py);
+                    run_day3_sweeps.sh reproduces results/ (json/csv per sweep, plots/, summary.md);
+                    results/before_optimisation/ keeps the earlier sweep outputs
 reports/            daily study reports (not part of the library)
 ```
 
@@ -59,11 +61,12 @@ reports/            daily study reports (not part of the library)
 | `index/ivf.py` | IVF-Flat approximate index |
 | `persistence.py` | `.npz` save/load, per-index state |
 | `cli.py` | `build` / `search` / `info` commands |
-| `bench/datasets.py` | Seeded synthetic datasets (clustered, gaussian) |
+| `bench/datasets.py` | Seeded synthetic datasets (clustered, overlapping, gaussian) |
 | `bench/evaluate.py` | Recall, latency, memory, speedup for one built index; algorithm registry |
 | `bench/run.py` | Parameter sweeps, result files, benchmark CLI |
 | `bench/plot.py` | Plots and `summary.md` generated from the result files |
 | `bench/overhead.py` | cProfile breakdown of one IVF query (small vs large N) |
+| `bench/optimise.py` | Before/after timings and result-row comparison for the Day 6 optimisations |
 | `app/corpus.py` | Load 20 Newsgroups; drop short posts and duplicates; number the rest |
 | `app/embedder.py` | `Embedder` interface and the sentence-transformers implementation |
 | `app/ingest.py` | Corpus -> cached embeddings -> cosine IVF index -> files in `app/data/` |
@@ -126,7 +129,9 @@ farthest from its centroid.
 Two details matter for speed (both measured, Day 6). `assign` ranks centroids by ‖c‖² − 2 p·c: ‖p‖² is
 the same for every centroid and sqrt is monotonic, so neither changes the argmin. Per-cluster sums use
 a sort by label and one `np.add.reduceat` instead of `np.add.at`, whose unbuffered scatter-add took
-74% of the build at 50,000 points and 512 clusters. Outputs are bit-identical to the earlier version.
+74% of the build at 50,000 points and 512 clusters. On the structured inputs tried the output was
+bit-identical to the earlier version; on structureless (Gaussian) data it is not, because rounding-level
+differences send the run to a different but equally good local minimum (section 8.4).
 
 ### 2.5 IVF-Flat (`index/ivf.py`)
 - Build: k-means (on up to `max_train_points` = 50,000 sampled vectors) gives L centroids; every
@@ -244,7 +249,7 @@ Memory (bytes):
   occasional outliers; speedup differences below roughly 20-30% between configurations are not
   meaningful (section 6.4).
 - **Only IVF is benchmarked so far.** HNSW and PQ comparisons, and a memory-versus-accuracy trade-off
-  plot (IVF-Flat's index is only 1.6-8% of the vector memory, so memory barely varies), come with those algorithms.
+  plot (IVF-Flat's index is about as large as the vectors, 102-109%, whatever the setting, so memory barely varies), come with those algorithms.
 
 ## 6. Experimental results: IVF-Flat vs brute force
 
@@ -444,3 +449,44 @@ Each timing is a median of repeated passes on one run; differences under roughly
   16% `_scan_each`. The per-call NumPy overhead has shrunk, not disappeared.
 - **Not done:** multithreading, a smaller `nlist` at 100,000 (the grid edge), and reducing the scan work itself
   (for example with quantisation, planned).
+
+## 9. Requirements coverage
+
+How each project requirement maps to code, a test and a recorded result. "Test" names the file that
+checks it (`pytest` runs all of them: 93 tests at the time of writing).
+
+| Requirement | Where | Test | Recorded evidence |
+|---|---|---|---|
+| FR1 store vectors, unique ids, configurable dimension | `store.py` (`VectorStore(dim)`, int or str ids, duplicate ids rejected) | `test_core.py` (store add/get/growth/validation) | - |
+| FR2 cosine, Euclidean, dot from scratch | `metrics.py` | `test_core.py` (each metric against a naive reference; zero-vector and self-distance cases) | section 2.1; metric comparison in 6.5 |
+| FR3 brute-force search | `index/flat.py` | `test_core.py` (equals a full sort, 3 metrics) | exact baseline for every recall figure |
+| FR4 at least one ANN algorithm from scratch | `index/ivf.py` with `index/kmeans.py` (own k-means++ and Lloyd) | `test_ivf.py` (recall, full-probe exactness), `test_optimisations.py` | section 6 (synthetic), section 7 (real embeddings) |
+| FR5 configurable top-K | `k` argument on every `search`; `-k` on the CLI; `topk.py` | `test_core.py`, `test_ivf.py`, `test_cli.py` | - |
+| FR6 bulk insert and index build | `VectorStore.add_batch`, `Index.build(store)`, `build` CLI command | `test_core.py`, `test_cli.py` | build times in section 6 and 8 |
+| FR7 save and load | `persistence.py` (`.npz`, no pickle, atomic write) | `test_persistence.py` (identical results after a round trip; layout rebuilt on load in `test_optimisations.py`) | - |
+| FR8 CLI / API / library | `python -m vectorforge {build,search,info}`; the Python API in the README; `python -m app` | `test_cli.py`, `test_app_search.py` | README usage examples were run as written |
+| FR9 benchmark ANN against brute force | `bench/` | `test_bench.py`, `test_plot.py` | section 6: 1k / 10k / 100k vectors, D = 128, recall@10, latency, build time, memory, speedup, nlist/nprobe sweeps, plots |
+| FR10 practical application | `app/` semantic search over 20 Newsgroups | `test_app.py`, `test_app_search.py` (fake embedder, no torch needed) | section 7 (held-out recall and latency on real embeddings) |
+
+Library restriction: `vectorforge/` imports only NumPy and the standard library, and a search of
+`vectorforge/` and `bench/` finds no reference to FAISS, ChromaDB, Pinecone, Milvus, Annoy, hnswlib, scikit-learn or
+SciPy. `app/` uses sentence-transformers (embeddings) and scikit-learn only to download the dataset; neither touches
+the index code.
+
+Benchmark scope against the required minimum: sizes 1,000 / 10,000 / 100,000 and D = 128 are covered for IVF-Flat on
+synthetic data (section 6), and D = 384 on real embeddings at 17,325 vectors (section 7). The 1,000,000-vector
+benchmark, multithreading, dynamic insert/delete, metadata filtering and quantisation are not implemented; HNSW is
+not implemented either, so IVF-Flat is the only ANN algorithm (section 5, last item).
+
+## 10. Reproducing the results
+
+```bash
+.venv/bin/python -m pytest                          # tests
+sh bench/run_day3_sweeps.sh && .venv/bin/python -m bench.plot     # section 6 (about 2.5 minutes on the machine above)
+.venv/bin/python -m bench.optimise --compare        # section 8.3 (needs both --label before and after runs on disk)
+.venv/bin/python -m app.ingest && .venv/bin/python -m app evaluate --text-queries   # section 7 (downloads the dataset and model)
+```
+
+Recall figures reproduce exactly for a given seed on the same NumPy version; latency figures vary by roughly
+5-12% (section 6.4). The `before` half of section 8.3 was measured with the earlier code and cannot be re-created
+from the current code; it is stored in `bench/results/optimise_before.json`.

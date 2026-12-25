@@ -19,11 +19,25 @@ indexes so that trade-off can be measured.
 - Configurable top-K; save/load to a single `.npz` file
 - CLI: `build`, `search`, `info`
 
-Not yet implemented: see `DEVELOPMENT_STATUS.md`.
+Scope: one ANN algorithm (IVF-Flat). Indexes are built once from a complete store; there is no insert or delete after
+build. Known limits and their measured effects are listed in `DESIGN.md` section 5.
+
+## Demo video
+
+Demo video (up to 10 minutes): _link to be added_
+
+## Documentation
+
+| File | Contents |
+|---|---|
+| `DESIGN.md` | Architecture, algorithms, design decisions, complexity, limitations, measured results, requirement-to-test table |
+| `DEVELOPMENT.md` | Commands and conventions for working on the code |
+| `bench/results/summary.md` | Generated benchmark tables |
+| `app/results/summary.md` | Generated application evaluation |
 
 ## Installation
 
-Requires Python 3.10+.
+Developed and tested on Python 3.14 with NumPy 2.5; other versions have not been tested.
 
 ```bash
 python3 -m venv .venv
@@ -44,7 +58,7 @@ store.add_batch(list(range(10_000)), np.random.rand(10_000, 128))
 
 index = IVFIndex(metric="cosine", nlist=100, nprobe=8).build(store)
 rows, distances = index.search(np.random.rand(128), k=5)
-print(store.ids_for(rows))
+print(store.ids_for(rows))   # one list of 5 ids per query; a single query comes back as a (1, 5) result
 ```
 
 CLI (vectors come from a `.npy` array of shape `(n, D)`):
@@ -104,6 +118,15 @@ embedding the query and the time spent in the index search. Measured on this cor
 queries, 17,325 indexed): IVF with `nprobe=16` returns 97% of the exact top-10 and is 8.0x faster than brute
 force for the index search; `nprobe=8` gives 92% at 12.3x. Results, plot and caveats:
 `app/results/summary.md`, `app/results/recall_vs_latency.png`, `DESIGN.md` section 7.
+
+## Project layout
+
+```
+vectorforge/   the engine: store, metrics, top-K, k-means, FlatIndex, IVFIndex, persistence, CLI (NumPy only)
+bench/         benchmark harness, sweep script, plots and stored results
+app/           semantic-search demo on 20 Newsgroups (uses sentence-transformers)
+tests/         pytest suites
+```
 
 ## Testing
 
