@@ -9,6 +9,7 @@ python3 -m venv .venv
 .venv/bin/python -m bench.run --help                      # benchmark harness
 .venv/bin/python -m bench.plot                            # plots + summary from bench/results
 .venv/bin/python -m bench.overhead                        # per-query IVF profile
+.venv/bin/python -m bench.optimise --label after          # before/after timings (see --help); --compare prints the table
 .venv/bin/python -m app.ingest                            # build the search index into app/data/
 .venv/bin/python -m app search "query" --compare           # query it (also: shell, evaluate)
 ```

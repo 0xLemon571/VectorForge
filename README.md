@@ -15,7 +15,7 @@ indexes so that trade-off can be measured.
 - Vector store with unique ids (int or str) and configurable dimension; bulk insertion
 - Cosine, Euclidean and dot-product metrics implemented from scratch
 - `FlatIndex`: exact brute-force search (baseline)
-- `IVFIndex`: inverted-file ANN index with its own k-means clustering
+- `IVFIndex`: inverted-file ANN index with its own k-means clustering (keeps a list-ordered copy of the vectors for fast scans, so it uses about as much memory as the vectors themselves)
 - Configurable top-K; save/load to a single `.npz` file
 - CLI: `build`, `search`, `info`
 
@@ -69,6 +69,7 @@ Compare an index against brute force (recall@K, latency, build time, memory, spe
     --algo ivf --nlist 32 100 --nprobe 1 2 4 8 --out bench/results/my_run
 .venv/bin/python -m bench.plot          # plots + summary.md from bench/results/ivf_*.json
 sh bench/run_day3_sweeps.sh             # re-create the stored sweeps (resumable)
+.venv/bin/python -m bench.optimise --compare   # before/after table for the IVF optimisations
 ```
 
 Datasets are synthetic and seeded (`--kind clustered|overlapping|gaussian`, `--seed`), so recall is
@@ -100,8 +101,8 @@ Search it:
 
 Each answer lists rank, cosine similarity, newsgroup and the start of the post, plus the time spent
 embedding the query and the time spent in the index search. Measured on this corpus (500 held-out posts as
-queries, 17,325 indexed): IVF with `nprobe=16` returns 97% of the exact top-10 and is 2.4x faster than brute
-force for the index search; `nprobe=8` gives 92% at 4.4x. Results, plot and caveats:
+queries, 17,325 indexed): IVF with `nprobe=16` returns 97% of the exact top-10 and is 8.0x faster than brute
+force for the index search; `nprobe=8` gives 92% at 12.3x. Results, plot and caveats:
 `app/results/summary.md`, `app/results/recall_vs_latency.png`, `DESIGN.md` section 7.
 
 ## Testing

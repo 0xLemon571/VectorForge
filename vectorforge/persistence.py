@@ -57,5 +57,6 @@ def load_index(path: str | Path) -> Index:
             index = IVFIndex(meta["metric"], **meta["params"])
             index.store = store
             index.centroids, index.order, index.offsets = z["centroids"], z["order"], z["offsets"]
+            index.prepare_layout()  # the list-ordered vector copy is derived, so it is not stored
             return index
         raise ValueError(f"unknown index type {meta['type']!r}")

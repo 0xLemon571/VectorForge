@@ -22,6 +22,9 @@ def smallest_k(distances: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
         part = np.argpartition(distances, k - 1, axis=1)[:, :k]
     else:
         part = np.broadcast_to(np.arange(n), distances.shape).copy()
-    part_d = np.take_along_axis(distances, part, axis=1)
+    # Plain advanced indexing instead of np.take_along_axis: same result, far less Python overhead per
+    # call, which matters because IVF calls this once per query on small arrays.
+    rows = np.arange(distances.shape[0])[:, None]
+    part_d = distances[rows, part]
     order = np.argsort(part_d, axis=1, kind="stable")
-    return np.take_along_axis(part, order, axis=1), np.take_along_axis(part_d, order, axis=1)
+    return part[rows, order], part_d[rows, order]

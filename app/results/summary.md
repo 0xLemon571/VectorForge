@@ -2,23 +2,23 @@
 
 17,325 posts indexed, 500 held-out posts as queries, D=384, cosine, K=10, nlist=132, seed 0, latency = median of 5 passes, one query per call (index search only; the text-embedding step is excluded).
 
-Exact search: 1.672 ms/query, same-topic@10 = 0.680.
+Exact search: 1.604 ms/query, same-topic@10 = 0.680.
 
 | nprobe | scanned | recall@K | same-topic@K | ms/query | speedup | pass spread |
 |---|---|---|---|---|---|---|
-| 1 | 0.8% | 0.540 | 0.649 | 0.113 | 14.75x | 21% |
-| 2 | 1.5% | 0.700 | 0.665 | 0.152 | 10.98x | 2% |
-| 4 | 3.0% | 0.831 | 0.676 | 0.228 | 7.34x | 9% |
-| 8 | 6.1% | 0.923 | 0.683 | 0.382 | 4.38x | 8% |
-| 16 | 12.1% | 0.970 | 0.680 | 0.696 | 2.40x | 10% |
-| 32 | 24.2% | 0.990 | 0.680 | 1.442 | 1.16x | 40% |
-| 64 | 48.5% | 0.998 | 0.680 | 2.850 | 0.59x | 8% |
+| 1 | 0.8% | 0.540 | 0.649 | 0.054 | 29.92x | 19% |
+| 2 | 1.5% | 0.700 | 0.665 | 0.073 | 21.85x | 9% |
+| 4 | 3.0% | 0.831 | 0.676 | 0.097 | 16.48x | 6% |
+| 8 | 6.1% | 0.923 | 0.683 | 0.130 | 12.29x | 3% |
+| 16 | 12.1% | 0.970 | 0.680 | 0.201 | 7.96x | 4% |
+| 32 | 24.2% | 0.990 | 0.680 | 0.346 | 4.63x | 19% |
+| 64 | 48.5% | 0.998 | 0.680 | 0.592 | 2.71x | 48% |
 
 `pass spread` = (slowest - fastest pass) / median pass; above about 50% the latency in that row is unreliable.
 
 ## Hand-written text queries (real model, K=5, nprobe=8)
 
-Mean on-topic fraction: IVF 0.957, exact 0.943; mean overlap of IVF with exact 0.971. Median per query: embedding 4.6 ms, IVF search 0.49 ms, exact search 1.77 ms (medians, because a few queries are slow outliers).
+Mean on-topic fraction: IVF 0.957, exact 0.943; mean overlap of IVF with exact 0.971. Median per query: embedding 5.7 ms, IVF search 0.52 ms, exact search 1.62 ms (medians, because a few queries are slow outliers).
 
 | query | IVF on-topic | exact on-topic | overlap |
 |---|---|---|---|

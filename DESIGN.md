@@ -2,7 +2,7 @@
 
 Covers: architecture, algorithms, design decisions, complexity analysis, limitations.
 Status of this document: describes what is implemented today (store, metrics, flat, k-means,
-IVF, persistence, CLI, benchmark harness, IVF benchmark results, semantic-search application). New algorithms are added here as they land.
+IVF with its optimised scan paths, persistence, CLI, benchmark harness, IVF benchmark results, semantic-search application). New algorithms are added here as they land.
 
 Notation: N stored vectors, D dimensions, Q queries, K results per query,
 L = `nlist`, P = `nprobe`.
@@ -105,9 +105,14 @@ Add a metric: add a function to `metrics.py` and the `METRICS` dict.
   pairs is one matrix multiply.
 - Cosine: 1 − q·x / (‖q‖‖x‖), with a 1e-12 floor on the norm product so zero vectors give distance 1.
 - Dot: −q·x.
+- `vector_stats(name, vectors)` returns the per-vector quantity a metric can reuse (squared norms for
+  Euclidean, norms for cosine, nothing for dot). Indexes that scan the same vectors for many queries
+  compute it once and pass it as the metric's third argument instead of recomputing it per query.
 
 ### 2.2 Top-K selection (`topk.py`)
 `np.argpartition` isolates the K smallest per row (introselect), then only those K are sorted.
+Values are read back with plain advanced indexing rather than `np.take_along_axis` (same result,
+6.4 µs instead of 11.1 µs per call on one 800-candidate row, measured), because IVF calls it per query.
 
 ### 2.3 Brute force (`FlatIndex`)
 Compute all distances from each query to every vector (queries in blocks of 256), select top-K.
@@ -118,12 +123,24 @@ k-means++ initialisation (D² sampling), then Lloyd iterations until the largest
 movement is below `tol` or `max_iter` (default 25). Empty clusters are re-seeded on the point
 farthest from its centroid.
 
+Two details matter for speed (both measured, Day 6). `assign` ranks centroids by ‖c‖² − 2 p·c: ‖p‖² is
+the same for every centroid and sqrt is monotonic, so neither changes the argmin. Per-cluster sums use
+a sort by label and one `np.add.reduceat` instead of `np.add.at`, whose unbuffered scatter-add took
+74% of the build at 50,000 points and 512 clusters. Outputs are bit-identical to the earlier version.
+
 ### 2.5 IVF-Flat (`index/ivf.py`)
 - Build: k-means (on up to `max_train_points` = 50,000 sampled vectors) gives L centroids; every
   vector is assigned to its nearest centroid. Lists are stored as `order` (rows grouped by list)
-  and `offsets` (list boundaries).
+  and `offsets` (list boundaries). A copy of the vectors grouped by list (`list_vectors`) and their
+  norms (`list_stats`) is kept next to them, so scanning a list is a contiguous read. This copy is
+  derived data: it is not saved and `prepare_layout()` rebuilds it on load.
 - Search: rank the L centroids for the query, take the P nearest, compute exact distances to all
-  vectors in those lists, return top-K.
+  vectors in those lists, return top-K. Two scan paths give the same answers:
+  one-query-at-a-time (join the P contiguous list slices, one distance computation) and, when
+  `queries * P / L >= 4`, a list-major batch path (each probed list is scored once for all queries that
+  probe it, one matrix multiply per list; each (query, list) pair keeps a top-K in its own slot and a final
+  top-K over the P·K slots gives the answer). The threshold of 4 is the measured break-even: at a ratio of
+  about 2 the batch path ties or loses, at 8 it is 1.7-2.7x faster.
 - P = L reproduces exact search (verified by test); smaller P trades recall for speed.
 - Cosine: clustering uses L2-normalised vectors. Centroids are ranked with the index metric.
 
@@ -147,6 +164,9 @@ farthest from its centroid.
 | Euclidean via matmul expansion | One BLAS call instead of an (Q, N, D) tensor | float32 cancellation near zero distance (see 5) |
 | Contiguous float32 matrix, doubling growth | Fast scans, half the memory of float64, amortised O(1) append | Precision limit; one big allocation |
 | Validate whole batch before inserting | A failed insert never leaves partial state | Extra pass over ids |
+| IVF keeps a list-ordered copy of the vectors (`list_vectors`) and their norms, rebuilt on load, not saved | Candidate access was about half of query time at N=100,000 (91 µs of the gather vs 1.5 µs for views, 13 µs as one sequential copy, 200 varied queries): scattered rows miss the cache | Index memory roughly doubles (a second copy of the vectors); a little extra time at load |
+| Two IVF scan paths chosen by `queries·nprobe/nlist` | Batch path amortises Python overhead and matmul setup when lists are shared; it loses when they are not | Two code paths to keep equal (a test asserts same rows) |
+| Per-vector norms precomputed once (`vector_stats`) | Recomputing candidate norms was 12 of 22 µs per query distance step | 4 bytes per vector |
 | IVF lists as CSR arrays (`order` + `offsets`) | Compact, fast to save, no per-list Python objects | Not cheaply extendable (see 5) |
 | k-means on a sample for large N | Centroid quality saturates; build cost stays bounded | Slightly worse centroids than full-data training |
 | `.npz`, `allow_pickle=False`, write-then-rename | Loading cannot execute code; crash cannot corrupt an existing file | Ids limited to JSON types |
@@ -187,6 +207,8 @@ Memory (bytes):
 | IVF centroids | 4·L·D |
 | IVF `order` | 8·N |
 | IVF `offsets` | 8·(L+1) |
+| IVF `list_vectors` (list-ordered copy) | 4·N·D (same as the vectors themselves) |
+| IVF `list_stats` (norms in list order) | 4·N (none for dot) |
 | Search scratch | Flat: 4·block·N for the distance block; IVF: candidates of P lists per query |
 
 ## 5. Limitations
@@ -199,9 +221,15 @@ Memory (bytes):
   Euclidean (section 6.5).
 - **Static indexes:** IVF is built from a complete store; there is no insert or delete after
   build (planned).
-- **Python-level search loop:** IVF queries are processed one at a time in a Python loop; Flat is
-  vectorised. The code adds no threading of its own (NumPy's BLAS may). Profiling shows the
-  resulting per-call NumPy overhead is why IVF gives no speedup at N = 1,000 (section 6.3).
+- **Python-level search loop:** single IVF queries are still processed in a Python loop (the batch path loops
+  over lists instead); Flat is vectorised. The code adds no threading of its own (NumPy's BLAS may). The
+  per-call NumPy overhead is why IVF gives little speedup at N = 1,000 (section 6.3, and section 8 for what
+  the Day 6 work changed).
+- **IVF memory:** because of the list-ordered copy (section 2.5), an `IVFIndex` costs about as much memory as
+  the vectors it indexes, not the 1.6-8% measured on Day 3. There is no switch to turn the copy off.
+- **Ties:** when several vectors are at exactly the same distance, which of them fill the last top-K places
+  depends on scan order, so two correct searches can return different ids. Tests that compare ids use data
+  without ties.
 - **List imbalance:** IVF latency depends on how evenly k-means splits the data.
 - **Everything in RAM:** store and index are loaded fully into memory; no memory-mapping.
 - **Ids** must be JSON-serialisable (int or str) to be saved.
@@ -226,59 +254,66 @@ every number below is copied from `bench/results/summary.md` (generated by `pyth
 Reproduce everything with `sh bench/run_day3_sweeps.sh && python -m bench.plot`.
 Grid per N: nlist in {8..64} (1k), {16..256} (10k), {64..1024} (100k); nprobe in powers of two up to nlist.
 
+These are the results **after the Day 6 optimisations** (section 8). The Day 3 results, measured with the earlier
+code, are kept in `bench/results/before_optimisation/` (same file names, plus its own `summary.md` and plots).
+
 ### 6.1 Speedup at a recall floor (best configuration in the grid)
 
-| Data | N | brute force ms/query | speedup at recall >= 0.90 | speedup at recall >= 0.95 |
-|---|---|---|---|---|
-| clustered | 1,000 | 0.057 | 1.02x | 1.02x |
-| clustered | 10,000 | 0.281 | 4.46x | 4.01x |
-| clustered | 100,000 | 3.327 | 17.20x | 15.67x |
-| overlapping | 1,000 | 0.059 | 1.01x | 1.01x |
-| overlapping | 10,000 | 0.295 | 4.63x | 4.02x |
-| overlapping | 100,000 | 3.297 | 13.33x | 11.94x |
-| gaussian | 1,000 | 0.062 | 0.58x | 0.56x |
-| gaussian | 10,000 | 0.309 | 0.38x | 0.38x |
-| gaussian | 100,000 | 3.240 | 0.23x | 0.23x |
+| Data | N | brute force ms/query | speedup at recall >= 0.90 | speedup at recall >= 0.95 | (Day 3, before: >= 0.95) |
+|---|---|---|---|---|---|
+| clustered | 1,000 | 0.059 | 1.74x | 1.74x | 1.02x |
+| clustered | 10,000 | 0.287 | 7.19x | 7.19x | 4.01x |
+| clustered | 100,000 | 3.199 | 40.18x | 40.18x | 15.67x |
+| overlapping | 1,000 | 0.053 | 1.56x | 1.56x | 1.01x |
+| overlapping | 10,000 | 0.284 | 7.59x | 7.36x | 4.02x |
+| overlapping | 100,000 | 2.951 | 37.19x | 37.19x | 11.94x |
+| gaussian | 1,000 | 0.052 | 0.73x | 0.72x | 0.56x |
+| gaussian | 10,000 | 0.285 | 1.05x | 1.05x | 0.38x |
+| gaussian | 100,000 | 3.056 | 0.99x | 0.99x | 0.23x |
 
-(0.23x means IVF was about 4x *slower* than brute force.) Plots: `bench/results/plots/`
-(`recall_vs_latency_*.png`, `recall_vs_nprobe_*.png`, `build_and_memory_vs_nlist.png`, `speedup_at_recall_0.90.png`).
+Plots: `bench/results/plots/` (`recall_vs_latency_*.png`, `recall_vs_nprobe_*.png`,
+`build_and_memory_vs_nlist.png`, `speedup_at_recall_0.90.png`). In most 100,000-vector rows (all
+clustered rows, and overlapping at recall 0.90 and 0.95) the best setting is the smallest `nlist` in the grid
+(64) with `nprobe = 1`, i.e. at the edge of the grid, so a smaller `nlist` might do better still; it was not run.
 
 ### 6.2 What the results show
 
 - **Speedup grows with N and depends on structure.** On clustered and overlapping data IVF reaches
-  recall >= 0.95 with 12-16x lower latency at 100,000 vectors, 4x at 10,000, and none at 1,000.
+  recall >= 0.95 with 37-40x lower latency at 100,000 vectors, 7x at 10,000, and 1.6-1.7x at 1,000.
 - **`nprobe` is the accuracy/speed dial:** recall rises steeply over the first few probes and
   saturates near 1.0 (`recall_vs_nprobe_*.png`); beyond that more probing only adds latency.
-- **Without cluster structure IVF loses.** On isotropic Gaussian data in 128-D, recall stays low until
+- **Without cluster structure IVF does not win.** On isotropic Gaussian data in 128-D, recall stays low until
   a large share of the lists is scanned (N = 100,000, nlist = 256: scanning 6% of the lists gave recall
-  0.26, 25% gave 0.64, 50% gave 0.87), so reaching recall 0.9 needs scanning most of the data and the
-  best qualifying setting is slower than brute force at every size. This is the expected
-  limit of partition-based ANN in high dimensions, not a bug (probing every list returns exact results).
-- **Build time and memory:** at 100,000 vectors the index builds in 5-9 s (k-means dominates; it
-  trains on a 50,000-vector sample) and adds 0.8-1.3 MB for 48.8 MB of vectors. Index size relative to
-  the vectors is 1.6-2.6% at 100,000 and up to 8.1% at 1,000. Build time is not monotonic in nlist
-  (the number of k-means iterations until convergence varies).
+  0.26, 25% gave 0.64, 50% gave 0.87). The only settings that reach recall 0.9 probe (nearly) every list, so
+  they are brute force in disguise and the speedup is about 1.0x (0.72-1.05x; the 1.05x at N = 10,000 is
+  within measurement noise). Before the optimisation the corresponding settings were 1.8-4.3x slower than brute force.
+  This is the expected limit of partition-based ANN in high dimensions, not a bug (probing every list returns
+  exact results).
+- **Build time and memory:** at 100,000 vectors the index builds in 0.8-4.5 s across the grid (Day 3: 5-9 s for
+  the settings that were best then). The index is now about as large as the vectors it indexes (102-109% of
+  the vector memory; it was 1.6-8% on Day 3) because of the list-ordered vector copy (section 2.5). Build time
+  is not monotonic in nlist (the number of k-means iterations until convergence varies).
 
-### 6.3 Why small N shows no speedup, and why measured speedup is below the ideal
+### 6.3 Where the time went before the optimisation (Day 3 diagnosis, old code)
 
 `python -m bench.overhead` profiles single-query IVF search (cProfile; shares, not absolute times, are
-meaningful, and profiling inflates call-heavy code). At N = 1,000 (nlist 16, nprobe 2) a query scans
-about 125 vectors instead of 1,000, yet roughly a third of the time is NumPy call bookkeeping
+meaningful, and profiling inflates call-heavy code). With the Day 3 code, at N = 1,000 (nlist 16, nprobe 2) a
+query scans about 125 vectors instead of 1,000, yet roughly a third of the time was NumPy call bookkeeping
 (`take_along_axis` and helpers inside `smallest_k`, `issubdtype`), a fixed cost per call that does not
 shrink with the data. At N = 100,000 (nlist 512, nprobe 4) the idealised work drops about 77x
-(100,000 / (512 + 4 x 195)) but measured latency drops 17x; there the largest share of time (44%) is the
-body of `IVFIndex.search` itself, which includes gathering candidate rows by fancy indexing (we infer,
-but did not separately time, that this copy dominates). Both point to the per-query Python path as the
-optimisation target (planned: batched queries and a cheaper top-K for 1-D input).
+(100,000 / (512 + 4 x 195)) but measured latency dropped 17x; 44% of the time was inside `IVFIndex.search`
+itself, which was suspected to be the candidate gather. Section 8 measures that suspicion (it was right: the
+gather was 91 µs of a roughly 190 µs query) and what was done about it.
 
 ### 6.4 Measurement reliability
 
-Recall is deterministic: identical to the last digit across two independent full runs. Latency is not.
-Comparing the reported latency of every configuration across the two runs: median change 5% (N=1k),
+Day 3 (old code, two independent full runs): recall is deterministic, identical to the last digit. Latency is
+not: comparing the reported latency of every configuration across the two runs, median change 5% (N=1k),
 12% (10k), 5% (100k); 90th percentile 31%, 38%, 20%; worst case 378% (a 0.02 ms measurement at N=1k).
-About 15% of rows in the final run show a >50% spread between their fastest and slowest pass (the median
-reported is robust to a single bad pass). "Best speedup" picks the maximum over many noisy configurations
-and is therefore biased slightly upward. Treat differences under roughly 20-30% as noise.
+The post-optimisation sweeps were run once, so their run-to-run spread was not measured; 35 of 315 rows
+(11%) show a >50% spread between their fastest and slowest pass (the median reported is robust to a single bad
+pass), and the median spread is 9%. "Best speedup" picks the maximum over many noisy configurations and is
+therefore biased slightly upward. Treat differences under roughly 20-30% as noise.
 
 ### 6.5 Metric comparison (overlapping data, N = 10,000, nlist = 64)
 
@@ -299,29 +334,32 @@ posts are the queries, K = 10. Latency is one query per call, median of 5 passes
 embedding step is excluded). Machine: 8 CPUs, CPU only. Source: `app/results/heldout.json`, reproduced by
 `python -m app evaluate --text-queries`; plot: `app/results/recall_vs_latency.png`.
 
-Exact search takes 1.67 ms per query.
+Exact search takes 1.60 ms per query. Numbers below are from the run after the Day 6 optimisations; the last
+column is the same configuration measured on Day 5 with the earlier IVF (recall did not change).
 
-| nprobe | lists scanned | recall@10 | same-topic@10 | ms/query | speedup |
-|---|---|---|---|---|---|
-| 1 | 0.8% | 0.540 | 0.649 | 0.113 | 14.8x |
-| 2 | 1.5% | 0.700 | 0.665 | 0.152 | 11.0x |
-| 4 | 3.0% | 0.831 | 0.676 | 0.228 | 7.3x |
-| 8 | 6.1% | 0.923 | 0.683 | 0.382 | 4.4x |
-| 16 | 12.1% | 0.970 | 0.680 | 0.696 | 2.4x |
-| 32 | 24.2% | 0.990 | 0.680 | 1.442 | 1.2x (spread 40%) |
-| 64 | 48.5% | 0.998 | 0.680 | 2.850 | 0.59x |
+| nprobe | lists scanned | recall@10 | same-topic@10 | ms/query | speedup | ms/query on Day 5 |
+|---|---|---|---|---|---|---|
+| 1 | 0.8% | 0.540 | 0.649 | 0.054 | 29.9x | 0.113 |
+| 2 | 1.5% | 0.700 | 0.665 | 0.073 | 21.9x | 0.152 |
+| 4 | 3.0% | 0.831 | 0.676 | 0.097 | 16.5x | 0.228 |
+| 8 | 6.1% | 0.923 | 0.683 | 0.130 | 12.3x | 0.382 |
+| 16 | 12.1% | 0.970 | 0.680 | 0.201 | 8.0x | 0.696 |
+| 32 | 24.2% | 0.990 | 0.680 | 0.346 | 4.6x (spread 19%) | 1.442 |
+| 64 | 48.5% | 0.998 | 0.680 | 0.592 | 2.7x (spread 48%) | 2.850 |
 
 ### 7.1 What the results show
 
-- **Recall is reproducible, latency is not exactly.** Recall was identical in two full runs. In the first run the
-  `nprobe = 8` row measured 0.509 ms with a 75% spread between passes; in the second, 0.382 ms with 8%. Treat
-  latency differences under roughly 30% as noise, as in section 6.4.
-- **The best useful setting here is modest.** The best speedup with recall@10 >= 0.95 is 2.4x (`nprobe = 16`).
-  Synthetic data at N = 10,000 gave about 4x and at 100,000 about 12-16x (section 6.1), so the gain here is smaller;
+- **Recall is reproducible, latency is not exactly.** Recall was identical in all three full runs (two on Day 5, one
+  after the Day 6 optimisation, which is the evidence that the optimisation did not change answers on real
+  embeddings). On Day 5 the `nprobe = 8` row measured 0.509 ms with a 75% spread between passes in one run and
+  0.382 ms with 8% in the next. Treat latency differences under roughly 30% as noise, as in section 6.4.
+- **The best useful setting.** The best speedup with recall@10 >= 0.95 is 8.0x (`nprobe = 16`; 2.4x on Day 5).
+  Synthetic data at N = 10,000 gave about 7x and at 100,000 about 37-40x (section 6.1), so the gain here is smaller;
   the likely causes are the small corpus (17k) and embeddings that are less cleanly clustered than the synthetic
   data, but neither was isolated by an experiment. No attempt was made to tune `nlist` for this data; only `nlist` = 132 was run.
-- **Past about 25% of the lists scanned, IVF is no faster than exact search** (1.2x at 32, slower at 64): it pays
-  for ranking centroids and gathering candidates on top of scanning.
+- **IVF is faster than exact search at every probe count tried**, but the advantage shrinks as more lists are
+  scanned (2.7x at 48% of the lists). On Day 5 IVF was no faster than exact search beyond about 25% of the lists;
+  the optimisation moved that crossover out of the tested range.
 - **Same-topic@10 barely moves** (0.649 at nprobe 1, 0.680 from nprobe 16 on, the same as exact search): missing
   true neighbours costs little in newsgroup terms (a plausible reason, not tested: the missed posts are
   near-ties from the same group). Exact search itself reaches only 0.680 because many groups overlap in subject (for example the three
@@ -329,11 +367,80 @@ Exact search takes 1.67 ms per query.
 - **Text queries (14 hand-written, K = 5, nprobe = 8, real model).** Mean fraction of results in an on-topic
   newsgroup: IVF 0.957, exact 0.943 (a difference of one or two results among 70; not meaningful). Overlap of IVF
   with exact: 0.971. The accepted newsgroups for each query were fixed before running.
-- **End-to-end, the model dominates.** Median per query: embedding 4.6 ms, IVF search 0.49 ms, exact search
-  1.77 ms. Replacing exact search by IVF saves about 1.3 ms of roughly 6.4 ms, so at this corpus size the
-  application would feel the same with brute force; the index matters as the corpus grows (section 6: 12-16x at
-  100k vectors). A few queries had embedding times of 100-600 ms (outliers, cause not investigated), which is why
-  the report quotes medians.
+- **End-to-end, the model dominates.** Median per query: embedding 5.7 ms, IVF search 0.52 ms, exact search
+  1.62 ms. Replacing exact search by IVF saves about 1.1 ms of roughly 7.3 ms, so at this corpus size the
+  application would feel about the same with brute force; the index matters as the corpus grows (section 6: 37-40x at
+  100k vectors). These text-query timings are one call per query, not repeated passes, which probably explains
+  why the IVF search shows 0.52 ms here against 0.13 ms in the table above (cold caches; not tested). A few queries
+  had embedding times of 100-600 ms on Day 5 (outliers, cause not investigated), which is why the report quotes medians.
 
 Limitations of this evaluation: one dataset, one seed, one `nlist`; same-topic is a proxy; the 500 held-out queries are
 whole posts, which are longer than typical search queries (the 14 text queries are the short-query check).
+
+## 8. Optimising IVF (Day 6): what was measured, what changed, what it cost
+
+Method: capture a baseline with the old code (`python -m bench.optimise --label before`), change one thing at a
+time, check answers did not change, then measure again (`--label after`, `--compare`). Data: `overlapping`,
+D = 128, Euclidean, K = 10, 1,000 queries (200 for the single-query timing), seed 0.
+Files: `bench/results/optimise_{before,after}.json/.npz`, `optimise_summary.md`.
+
+### 8.1 Where the time was (each item measured before it was changed)
+
+| Suspect (Day 3 plan) | Measurement | Verdict |
+|---|---|---|
+| k-means centroid update | `np.add.at` = 5.72 s of 7.73 s (74%) at 50,000 points, 512 clusters | Dominant cost of the build |
+| k-means distance work | `euclidean_distance` 1.46 s: recomputes point norms and takes sqrt although only the argmin is needed | Secondary |
+| Candidate gather in search | With 200 varied queries at N = 100,000, nprobe 4: gather 91.5 µs vs 13.4 µs as one sequential copy vs 1.5 µs as views of a list-ordered copy. A single repeated query showed only 17 µs (cache-hot), which is why the test uses varied queries | About half of query time |
+| Candidate norms | 22.4 µs per distance call, 10.4 µs with norms precomputed | Worth fixing |
+| Top-K helper overhead | 11.1 µs vs 6.4 µs per call on one 800-candidate row | Small but per query |
+| Batched queries | One-query-at-a-time loop: batch mode gave no per-query gain | Needs a different algorithm, not tuning |
+
+### 8.2 Changes
+
+1. k-means: sort-and-`reduceat` for per-cluster sums; argmin without `||p||^2` or sqrt; point norms hoisted out of the k-means++ loop.
+2. `smallest_k`: advanced indexing instead of `np.take_along_axis`.
+3. `vector_stats` in `metrics.py` and an optional third argument on the metrics, so per-vector norms are computed once.
+4. IVF keeps `list_vectors` / `list_stats` (grouped by list), rebuilt on load, not saved (file format unchanged).
+5. List-major batch scan, used when `queries * nprobe / nlist >= 4` (break-even measured: ratio 2 ties or loses; ratio 8 is 1.7-2.7x faster).
+
+### 8.3 Result (measured; `python -m bench.optimise --compare`)
+
+| N | nlist | nprobe | build before -> after | single-query ms | batch ms/query | recall before -> after | same result rows |
+|---|---|---|---|---|---|---|---|
+| 1,000 | 16 | 2 | 0.02s -> 0.00s (10.6x) | 0.060 -> 0.038 (1.57x) | 0.033 -> 0.003 (10.61x) | 1.000 -> 1.000 | 100.0% of entries |
+| 10,000 | 128 | 4 | 0.38s -> 0.05s (7.1x) | 0.086 -> 0.063 (1.36x) | 0.064 -> 0.013 (5.05x) | 1.000 -> 1.000 | 100.0% of entries |
+| 100,000 | 512 | 4 | 7.35s -> 1.81s (4.1x) | 0.193 -> 0.087 (2.21x) | 0.148 -> 0.031 (4.84x) | 0.917 -> 0.917 | 100.0% of entries |
+| 100,000 | 512 | 16 | 7.35s -> 1.81s (4.1x) | 0.483 -> 0.162 (2.99x) | 0.490 -> 0.066 (7.47x) | 1.000 -> 1.000 | 100.0% of entries |
+
+Build times at 1,000 and 10,000 vectors are a few milliseconds to tens of milliseconds, so their ratios are rough.
+Single-query latency improved 1.4-3.0x and batch throughput 4.8-10.6x per query. Distances differ from the old
+ones by at most about 1e-5 (float32 rounding from the precomputed norms).
+Each timing is a median of repeated passes on one run; differences under roughly 20-30% would be noise
+(section 6.4), the gains here are larger than that.
+
+### 8.4 Correctness evidence, and one place where the answers do change
+
+- On these four configurations every result row is identical to the old code's.
+- Across the 315 rows of the full re-run sweeps, recall equals the Day 3 value in 281 rows and differs in 34,
+  by at most 0.0145 (31 of the 34 are Gaussian data, 3 are clustered at 100,000). The search code is not the
+  cause: on identical lists the new search returns the same top-10 sets as the old algorithm for 200 of 200
+  queries, on both scan paths. The cause is k-means: on structureless data rounding-level differences in the
+  centroid choice send the new and old runs to different local minima (agreement 86.5% of training labels at
+  N = 100,000, nlist = 128, Gaussian). The two clusterings are equally good: final inertia differs by 0.008%,
+  less than the roughly 0.04% spread the old code itself shows between seeds. On the structured inputs tried,
+  k-means output was bit-identical.
+- Tests (`tests/test_optimisations.py`): cluster sums vs a scatter-add reference; `assign` vs full distances;
+  `smallest_k` vs a full sort; precomputed norms vs recomputed; one-at-a-time vs batch scan return the same rows
+  for all three metrics; both paths exact at full probe and padded identically; layout matches the store and is
+  rebuilt on load; k-means quality vs a naive float64 Lloyd. Four deliberate breakages of the new code were each
+  caught by a test (a fifth change was an equivalent mutant).
+
+### 8.5 Cost and remaining profile
+
+- **Memory:** index memory rose from 1.6-8% to 102-109% of the vector memory (section 6.2). There is no option to
+  disable the copy; an `IVFIndex` over 1,000,000 x 128 vectors now adds about 0.5 GB on top of the 0.5 GB of vectors.
+- **Remaining single-query profile** (`python -m bench.overhead`, shares): at N = 100,000, 23% in `_scan_each`,
+  22% in `euclidean_distance`, 16% in `argpartition`; at N = 1,000, 25% `euclidean_distance`, 16% `smallest_k`,
+  16% `_scan_each`. The per-call NumPy overhead has shrunk, not disappeared.
+- **Not done:** multithreading, a smaller `nlist` at 100,000 (the grid edge), and reducing the scan work itself
+  (for example with quantisation, planned).

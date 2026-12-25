@@ -6,6 +6,15 @@ Build : k-means -> `nlist` centroids; each vector goes into the list of its near
 Search: rank centroids by distance to the query, scan only the `nprobe` best lists
         exhaustively, return the top-K among those candidates.
 
+Layout: besides `order`/`offsets`, the index keeps `list_vectors`, a copy of the vectors stored
+        grouped by list, plus per-vector norms in the same order. Scanning a list is then a
+        contiguous read instead of a gather of scattered rows (measured at N=100,000: 91 us vs
+        1.5 us per query for the candidate access). The price is memory: the copy roughly doubles
+        what the index holds. It is derived data: not saved, rebuilt by `prepare_layout()` on load.
+
+Batches: with enough queries per list, search() switches to a list-major path (each probed list
+        is scanned once for all the queries that probe it, one matrix multiply per list).
+
 Cosine: vectors are clustered on their L2-normalised copies (spherical k-means
 approximation), so clusters follow angle rather than length.
 """
@@ -16,8 +25,16 @@ import numpy as np
 
 from vectorforge.index.base import Index
 from vectorforge.index.kmeans import assign, kmeans
+from vectorforge.metrics import vector_stats
 from vectorforge.store import VectorStore
 from vectorforge.topk import smallest_k
+
+
+# search() uses the list-major batch path when, on average, at least this many (query, probed list) pairs
+# share a list, i.e. queries * nprobe / nlist >= BATCH_PAIRS_PER_LIST. Measured break-even (Day 6): ratio
+# ~2 is a tie or a loss, ratio 8 is 1.7-2.7x faster. Below it, one-query-at-a-time is faster.
+BATCH_PAIRS_PER_LIST = 4
+BATCH_CHUNK = 1024   # queries per chunk on the batch path (bounds the (chunk, nprobe*k) work arrays)
 
 
 def _normalise(x: np.ndarray) -> np.ndarray:
@@ -43,6 +60,8 @@ class IVFIndex(Index):
         self.centroids: np.ndarray | None = None
         self.order: np.ndarray | None = None
         self.offsets: np.ndarray | None = None
+        self.list_vectors: np.ndarray | None = None  # vectors grouped by list (derived; see module doc)
+        self.list_stats: np.ndarray | None = None    # per-vector norms in the same order
 
     def _geometry(self, x: np.ndarray) -> np.ndarray:
         return _normalise(x) if self.metric_name == "cosine" else x
@@ -64,7 +83,13 @@ class IVFIndex(Index):
         labels = assign(data, self.centroids)
         self.order = np.argsort(labels, kind="stable").astype(np.int64)
         self.offsets = np.concatenate([[0], np.cumsum(np.bincount(labels, minlength=nlist))])
+        self.prepare_layout()
         return self
+
+    def prepare_layout(self) -> None:
+        """Build the list-ordered vector copy and norms from `order` (call after loading saved state)."""
+        self.list_vectors = np.ascontiguousarray(self.store.vectors[self.order])
+        self.list_stats = vector_stats(self.metric_name, self.list_vectors)
 
     def list_sizes(self) -> np.ndarray:
         return np.diff(self.offsets)
@@ -72,23 +97,79 @@ class IVFIndex(Index):
     def search(self, queries: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
         """Rows are padded with -1 (distance inf) if fewer than k candidates were probed."""
         queries = self._check_ready(queries)
-        if self.centroids is None:
+        if self.centroids is None or self.list_vectors is None:
             raise RuntimeError("index not built; call build(store) first")
+        if k < 1:
+            raise ValueError("k must be >= 1")
         nprobe = min(self.nprobe, len(self.centroids))
-        vectors = self.store.vectors
         # Rank clusters with the same geometry used to build them.
         probe_lists, _ = smallest_k(self.metric(self._geometry(queries), self.centroids), nprobe)
 
         rows_out = np.full((len(queries), k), -1, dtype=np.int64)
         dist_out = np.full((len(queries), k), np.inf, dtype=np.float32)
-        for qi, lists in enumerate(probe_lists):
-            cand = np.concatenate([self.order[self.offsets[c] : self.offsets[c + 1]] for c in lists])
-            if len(cand) == 0:
-                continue
-            idx, d = smallest_k(self.metric(queries[qi : qi + 1], vectors[cand]), k)
-            rows_out[qi, : idx.shape[1]] = cand[idx[0]]
-            dist_out[qi, : idx.shape[1]] = d[0]
+        if len(queries) * nprobe < BATCH_PAIRS_PER_LIST * len(self.centroids):
+            self._scan_each(queries, probe_lists, k, rows_out, dist_out)
+        else:
+            for s in range(0, len(queries), BATCH_CHUNK):
+                sl = slice(s, s + BATCH_CHUNK)
+                self._scan_batched(queries[sl], probe_lists[sl], k, rows_out[sl], dist_out[sl])
         return rows_out, dist_out
 
+    def _scan_each(self, queries, probe_lists, k, rows_out, dist_out) -> None:
+        """One query at a time: join the probed lists (contiguous slices) and score them together."""
+        lv, ls, order, off = self.list_vectors, self.list_stats, self.order, self.offsets
+        for qi, lists in enumerate(probe_lists):
+            spans = [(off[c], off[c + 1]) for c in lists]
+            if len(spans) == 1:
+                a, b = spans[0]
+                cand, x, st = order[a:b], lv[a:b], None if ls is None else ls[a:b]
+            else:
+                cand = np.concatenate([order[a:b] for a, b in spans])
+                x = np.concatenate([lv[a:b] for a, b in spans])
+                st = None if ls is None else np.concatenate([ls[a:b] for a, b in spans])
+            if len(cand) == 0:
+                continue
+            idx, d = smallest_k(self.metric(queries[qi : qi + 1], x, st), k)
+            rows_out[qi, : idx.shape[1]] = cand[idx[0]]
+            dist_out[qi, : idx.shape[1]] = d[0]
+
+    def _scan_batched(self, queries, probe_lists, k, rows_out, dist_out) -> None:
+        """List-major: for each probed list, score all queries that probe it in one matrix multiply.
+
+        Each (query, probed list) pair keeps its own top-k in a slot of width k; a final top-k over
+        the nprobe*k slots of a query gives its answer. Unfilled slots stay (inf, -1), which sort last,
+        so the padding convention matches the one-query path.
+        """
+        nq, nprobe = probe_lists.shape
+        lv, ls, order, off = self.list_vectors, self.list_stats, self.order, self.offsets
+        slot_d = np.full((nq, nprobe * k), np.inf, dtype=np.float32)
+        slot_r = np.full((nq, nprobe * k), -1, dtype=np.int64)
+
+        pair_list = probe_lists.ravel()                  # list probed by each (query, slot) pair
+        pair_query = np.repeat(np.arange(nq), nprobe)
+        pair_slot = np.tile(np.arange(nprobe), nq)
+        by_list = np.argsort(pair_list, kind="stable")   # group the pairs that share a list
+        grouped = pair_list[by_list]
+        edges = np.flatnonzero(np.r_[True, grouped[1:] != grouped[:-1], True])
+        for s, e in zip(edges[:-1], edges[1:]):
+            c = grouped[s]
+            a, b = off[c], off[c + 1]
+            if a == b:
+                continue
+            members = by_list[s:e]
+            qs, slots = pair_query[members], pair_slot[members]
+            d = self.metric(queries[qs], lv[a:b], None if ls is None else ls[a:b])
+            kc = min(k, b - a)
+            idx, dd = smallest_k(d, kc)
+            cols = slots[:, None] * k + np.arange(kc)[None, :]
+            slot_d[qs[:, None], cols] = dd
+            slot_r[qs[:, None], cols] = order[a:b][idx]
+
+        idx, d = smallest_k(slot_d, k)
+        take = np.arange(nq)[:, None]
+        rows_out[:, : idx.shape[1]] = slot_r[take, idx]
+        dist_out[:, : idx.shape[1]] = d
+
     def memory_bytes(self) -> int:
-        return sum(a.nbytes for a in (self.centroids, self.order, self.offsets) if a is not None)
+        arrays = (self.centroids, self.order, self.offsets, self.list_vectors, self.list_stats)
+        return sum(a.nbytes for a in arrays if a is not None)

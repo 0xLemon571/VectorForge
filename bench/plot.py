@@ -22,7 +22,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
-from matplotlib.ticker import FuncFormatter, NullFormatter  # noqa: E402
+from matplotlib.ticker import FuncFormatter  # noqa: E402
 
 from bench.datasets import KINDS  # noqa: E402
 
@@ -53,7 +53,11 @@ def _plain(ax, axis="x"):
     """Readable numbers on a log axis (0.1, 1, 10 rather than 10^-1)."""
     a = ax.xaxis if axis == "x" else ax.yaxis
     a.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
-    a.set_minor_formatter(NullFormatter())
+    # Label the 2 and 5 minor ticks too: when the data spans less than a decade (fast queries on small N)
+    # the major ticks alone leave one or no label.
+    a.set_minor_formatter(FuncFormatter(
+        lambda v, _: f"{v:g}" if v > 0 and round(v / 10 ** np.floor(np.log10(v))) in (2, 5) else ""))
+    ax.tick_params(axis=axis, which="both", labelsize=8, labelcolor=MUTED)
 
 
 def _style(ax):
