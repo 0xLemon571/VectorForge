@@ -2,7 +2,7 @@
 
 Covers: architecture, algorithms, design decisions, complexity analysis, limitations.
 Status of this document: describes what is implemented today (store, metrics, flat, k-means,
-IVF, persistence, CLI, benchmark harness, IVF benchmark results, semantic-search application ingestion). New algorithms are added here as they land.
+IVF, persistence, CLI, benchmark harness, IVF benchmark results, semantic-search application). New algorithms are added here as they land.
 
 Notation: N stored vectors, D dimensions, Q queries, K results per query,
 L = `nlist`, P = `nprobe`.
@@ -23,6 +23,7 @@ cli.py drives all of the above
 Application (app/, sits on top of the library; the library never imports it):
 20 Newsgroups -> corpus.clean -> Embedder.encode (MiniLM, 384-d, unit length)
    -> embeddings.npy (cache) -> VectorStore (id = doc position) -> IVFIndex("cosine") -> save_index
+Query: text -> Embedder.encode -> index.search (IVF, or FlatIndex for comparison) -> ids_for -> docs[id]
 ```
 
 ### Directory layout and file responsibilities
@@ -39,9 +40,9 @@ vectorforge/        library package
     flat.py         FlatIndex, exact search (depends on base, topk)
     kmeans.py       kmeans(), assign() (depends on metrics)
     ivf.py          IVFIndex (depends on base, kmeans, topk)
-app/                semantic-search application (corpus.py, embedder.py, ingest.py); needs
+app/                semantic-search application (corpus, embedder, ingest, search, evaluate, __main__); needs
                     requirements.txt; derived files go to app/data/ (git-ignored)
-tests/              pytest suites: test_core, test_ivf, test_persistence, test_cli, test_bench, test_plot, test_app
+tests/              pytest suites: test_core, test_ivf, test_persistence, test_cli, test_bench, test_plot, test_app, test_app_search
 bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py);
                     run_day3_sweeps.sh reproduces results/ (json/csv per sweep, plots/, summary.md)
 reports/            daily study reports (not part of the library)
@@ -66,6 +67,9 @@ reports/            daily study reports (not part of the library)
 | `app/corpus.py` | Load 20 Newsgroups; drop short posts and duplicates; number the rest |
 | `app/embedder.py` | `Embedder` interface and the sentence-transformers implementation |
 | `app/ingest.py` | Corpus -> cached embeddings -> cosine IVF index -> files in `app/data/` |
+| `app/search.py` | `SemanticSearch`: load, embed query, IVF or exact search, ranked `Hit`s with separate embed/search timings |
+| `app/__main__.py` | `search`, `shell`, `evaluate` commands |
+| `app/evaluate.py` | Held-out recall/latency/same-topic evaluation, hand-written text queries, plot and `summary.md` in `app/results/` |
 
 Dependencies point one way: `metrics`, `topk` <- `store` <- `index/*` <- `persistence` <- `cli`.
 The library's only external dependency is NumPy (matplotlib for plots, pytest for tests). `app/` additionally
@@ -86,7 +90,8 @@ uses sentence-transformers (with torch) and scikit-learn (dataset download only)
 | CLI commands | `cli.py` |
 | Which posts are kept / how text is cleaned | `app/corpus.py` |
 | Embedding model | `app/embedder.py` (`MODEL_NAME`); delete `app/data/embeddings.npy` afterwards |
-| Application index settings (nlist, nprobe) | `app/ingest.py` |
+| Application index settings (nlist, nprobe) | `app/ingest.py` (build), `--nprobe` / `:nprobe` (query) |
+| What the application evaluation measures | `app/evaluate.py` |
 
 ### Extension points
 
@@ -150,6 +155,8 @@ farthest from its centroid.
 | Latency measured one query per call | Matches how a service answers queries; same protocol for every algorithm | Does not show batch throughput, where Flat's matmul benefits most |
 | Application in a separate `app/` package, behind an `Embedder` interface | Library stays NumPy-only; tests run without torch; the model can be swapped | One more layer to maintain |
 | Embeddings cached in `embeddings.npy`, invalidated only on shape change | Encoding is the slow step (57 s for 17.8k posts) | Changing the model or the cleaning rules without changing the shape needs a manual delete of the cache |
+| Application timings reported as embedding ms and index-search ms, after an untimed warm-up | The neural model, not the index, is most of a query's cost; model load and first-call effects would otherwise be counted | A one-query CLI run reports steady-state, not cold-start, cost |
+| Held-out queries for the application evaluation (posts removed from the index first) | A query that is itself indexed finds itself and inflates recall | Index is built on 500 fewer posts than the saved one |
 | Search-time params set on a built index | One build serves a whole sweep | Algorithms must expose such params as attributes |
 
 ## 4. Complexity analysis
@@ -200,10 +207,8 @@ Memory (bytes):
 - **Ids** must be JSON-serialisable (int or str) to be saved.
 - **Concurrency:** the structures are not designed for concurrent mutation.
 - **Section 6 benchmarks use synthetic data only:** results will not transfer unchanged to real embeddings.
-  Even the `overlapping` set is easier than typical embeddings; `gaussian` is the worst case. A first
-  measurement on real embeddings (the application, 17,825 posts, 384-d, nlist 134) needed much more probing:
-  recall@10 0.599 / 0.749 / 0.857 / 0.929 / 0.971 / 0.991 at nprobe 1 / 2 / 4 / 8 / 16 / 32 (queries were
-  indexed posts, so slightly optimistic; a held-out benchmark is still to do).
+  Even the `overlapping` set is easier than typical embeddings; `gaussian` is the worst case. Real-embedding behaviour is
+  measured in section 7 (held-out queries): it needs much more probing than the synthetic clustered data.
 - **Application:** the model truncates each post to its first 256 tokens, so long posts are searched by
   their opening only; the corpus is 1990s English newsgroup text and quoted replies/signatures were
   stripped by the loader, not by us.
@@ -285,3 +290,50 @@ and is therefore biased slightly upward. Treat differences under roughly 20-30% 
 
 Dot-product search needs more probes for the same recall because clusters are formed by L2 distance,
 not inner product. (Cosine was already saturated on this dataset; it says little beyond "works".)
+
+## 7. Experimental results: the semantic-search application (real embeddings)
+
+Setup: 17,825 cleaned 20 Newsgroups posts, `all-MiniLM-L6-v2` (384-d), cosine. For the evaluation, 500 random posts
+(seed 0) are removed, an index with `nlist` = 132 (about sqrt(N)) is built on the other 17,325, and the removed
+posts are the queries, K = 10. Latency is one query per call, median of 5 passes, index search only (the query
+embedding step is excluded). Machine: 8 CPUs, CPU only. Source: `app/results/heldout.json`, reproduced by
+`python -m app evaluate --text-queries`; plot: `app/results/recall_vs_latency.png`.
+
+Exact search takes 1.67 ms per query.
+
+| nprobe | lists scanned | recall@10 | same-topic@10 | ms/query | speedup |
+|---|---|---|---|---|---|
+| 1 | 0.8% | 0.540 | 0.649 | 0.113 | 14.8x |
+| 2 | 1.5% | 0.700 | 0.665 | 0.152 | 11.0x |
+| 4 | 3.0% | 0.831 | 0.676 | 0.228 | 7.3x |
+| 8 | 6.1% | 0.923 | 0.683 | 0.382 | 4.4x |
+| 16 | 12.1% | 0.970 | 0.680 | 0.696 | 2.4x |
+| 32 | 24.2% | 0.990 | 0.680 | 1.442 | 1.2x (spread 40%) |
+| 64 | 48.5% | 0.998 | 0.680 | 2.850 | 0.59x |
+
+### 7.1 What the results show
+
+- **Recall is reproducible, latency is not exactly.** Recall was identical in two full runs. In the first run the
+  `nprobe = 8` row measured 0.509 ms with a 75% spread between passes; in the second, 0.382 ms with 8%. Treat
+  latency differences under roughly 30% as noise, as in section 6.4.
+- **The best useful setting here is modest.** The best speedup with recall@10 >= 0.95 is 2.4x (`nprobe = 16`).
+  Synthetic data at N = 10,000 gave about 4x and at 100,000 about 12-16x (section 6.1), so the gain here is smaller;
+  the likely causes are the small corpus (17k) and embeddings that are less cleanly clustered than the synthetic
+  data, but neither was isolated by an experiment. No attempt was made to tune `nlist` for this data; only `nlist` = 132 was run.
+- **Past about 25% of the lists scanned, IVF is no faster than exact search** (1.2x at 32, slower at 64): it pays
+  for ranking centroids and gathering candidates on top of scanning.
+- **Same-topic@10 barely moves** (0.649 at nprobe 1, 0.680 from nprobe 16 on, the same as exact search): missing
+  true neighbours costs little in newsgroup terms (a plausible reason, not tested: the missed posts are
+  near-ties from the same group). Exact search itself reaches only 0.680 because many groups overlap in subject (for example the three
+  religion groups, or the PC and Mac hardware groups); it is a proxy, not a relevance score.
+- **Text queries (14 hand-written, K = 5, nprobe = 8, real model).** Mean fraction of results in an on-topic
+  newsgroup: IVF 0.957, exact 0.943 (a difference of one or two results among 70; not meaningful). Overlap of IVF
+  with exact: 0.971. The accepted newsgroups for each query were fixed before running.
+- **End-to-end, the model dominates.** Median per query: embedding 4.6 ms, IVF search 0.49 ms, exact search
+  1.77 ms. Replacing exact search by IVF saves about 1.3 ms of roughly 6.4 ms, so at this corpus size the
+  application would feel the same with brute force; the index matters as the corpus grows (section 6: 12-16x at
+  100k vectors). A few queries had embedding times of 100-600 ms (outliers, cause not investigated), which is why
+  the report quotes medians.
+
+Limitations of this evaluation: one dataset, one seed, one `nlist`; same-topic is a proxy; the 500 held-out queries are
+whole posts, which are longer than typical search queries (the 14 text queries are the short-query check).

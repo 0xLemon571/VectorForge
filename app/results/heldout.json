@@ -1,0 +1,318 @@
+{
+  "config": {
+    "n_index": 17325,
+    "n_heldout": 500,
+    "dim": 384,
+    "k": 10,
+    "nlist": 132,
+    "seed": 0,
+    "repeats": 5,
+    "metric": "cosine"
+  },
+  "exact": {
+    "recall": 1.0,
+    "latency_ms_mean": 1.6718087393091992,
+    "latency_ms_p50": 1.5924795006867498,
+    "latency_ms_p95": 2.734750602394342,
+    "latency_rel_range": 0.32808759698926404,
+    "qps": 598.1545475191173,
+    "speedup": 1.0,
+    "vectors_mb": 25.37841796875,
+    "index_mb": 0.0,
+    "total_mb": 25.37841796875,
+    "same_topic": 0.6804
+  },
+  "ivf": [
+    {
+      "recall": 0.5398,
+      "latency_ms_mean": 0.11334939312655479,
+      "latency_ms_p50": 0.11481251567602158,
+      "latency_ms_p95": 0.1704610331216827,
+      "latency_rel_range": 0.2059593105597336,
+      "qps": 8822.27925899434,
+      "speedup": 14.749163565813026,
+      "vectors_mb": 25.37841796875,
+      "index_mb": 0.3265533447265625,
+      "total_mb": 25.704971313476562,
+      "nprobe": 1,
+      "fraction_scanned": 0.007575757575757576,
+      "same_topic": 0.6488
+    },
+    {
+      "recall": 0.6998,
+      "latency_ms_mean": 0.15232341561932117,
+      "latency_ms_p50": 0.15024997992441058,
+      "latency_ms_p95": 0.19704107253346592,
+      "latency_rel_range": 0.021511786629972097,
+      "qps": 6564.978837522582,
+      "speedup": 10.9753889939502,
+      "vectors_mb": 25.37841796875,
+      "index_mb": 0.3265533447265625,
+      "total_mb": 25.704971313476562,
+      "nprobe": 2,
+      "fraction_scanned": 0.015151515151515152,
+      "same_topic": 0.6654
+    },
+    {
+      "recall": 0.8308,
+      "latency_ms_mean": 0.22780540899839252,
+      "latency_ms_p50": 0.22827100474387407,
+      "latency_ms_p95": 0.2955461561214179,
+      "latency_rel_range": 0.08979556172913007,
+      "qps": 4389.71139621648,
+      "speedup": 7.3387578752398985,
+      "vectors_mb": 25.37841796875,
+      "index_mb": 0.3265533447265625,
+      "total_mb": 25.704971313476562,
+      "nprobe": 4,
+      "fraction_scanned": 0.030303030303030304,
+      "same_topic": 0.6758
+    },
+    {
+      "recall": 0.9234,
+      "latency_ms_mean": 0.3818524405360222,
+      "latency_ms_p50": 0.38179202238097787,
+      "latency_ms_p95": 0.4975648742401971,
+      "latency_rel_range": 0.08382007248460323,
+      "qps": 2618.8126455241672,
+      "speedup": 4.378153867400747,
+      "vectors_mb": 25.37841796875,
+      "index_mb": 0.3265533447265625,
+      "total_mb": 25.704971313476562,
+      "nprobe": 8,
+      "fraction_scanned": 0.06060606060606061,
+      "same_topic": 0.6832
+    },
+    {
+      "recall": 0.9704,
+      "latency_ms_mean": 0.6957091591320932,
+      "latency_ms_p50": 0.660708494251594,
+      "latency_ms_p95": 0.8900517976144324,
+      "latency_rel_range": 0.09619373274035065,
+      "qps": 1437.3822550324244,
+      "speedup": 2.4030282156911715,
+      "vectors_mb": 25.37841796875,
+      "index_mb": 0.3265533447265625,
+      "total_mb": 25.704971313476562,
+      "nprobe": 16,
+      "fraction_scanned": 0.12121212121212122,
+      "same_topic": 0.6804
+    },
+    {
+      "recall": 0.99,
+      "latency_ms_mean": 1.4422675208188593,
+      "latency_ms_p50": 1.3300000282470137,
+      "latency_ms_p95": 2.0547559397527926,
+      "latency_rel_range": 0.398548764718575,
+      "qps": 693.3526447522314,
+      "speedup": 1.159153010919927,
+      "vectors_mb": 25.37841796875,
+      "index_mb": 0.3265533447265625,
+      "total_mb": 25.704971313476562,
+      "nprobe": 32,
+      "fraction_scanned": 0.24242424242424243,
+      "same_topic": 0.6804
+    },
+    {
+      "recall": 0.9982,
+      "latency_ms_mean": 2.850141095346771,
+      "latency_ms_p50": 2.709958527702838,
+      "latency_ms_p95": 3.282752420636825,
+      "latency_rel_range": 0.07595770123436325,
+      "qps": 350.859822916357,
+      "speedup": 0.5865705182240437,
+      "vectors_mb": 25.37841796875,
+      "index_mb": 0.3265533447265625,
+      "total_mb": 25.704971313476562,
+      "nprobe": 64,
+      "fraction_scanned": 0.48484848484848486,
+      "same_topic": 0.6804
+    }
+  ],
+  "text_queries": {
+    "k": 5,
+    "nprobe": 8,
+    "queries": [
+      {
+        "query": "how do rockets reach orbit",
+        "accepted": [
+          "sci.space"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 0.8,
+        "overlap_with_exact": 0.6,
+        "embed_ms": 172.906291030813,
+        "ivf_search_ms": 0.5585839971899986,
+        "exact_search_ms": 1.8312499742023647
+      },
+      {
+        "query": "best way to treat a bad headache",
+        "accepted": [
+          "sci.med"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 166.62358300527558,
+        "ivf_search_ms": 0.539666973054409,
+        "exact_search_ms": 1.7299160244874656
+      },
+      {
+        "query": "encrypting email with public keys",
+        "accepted": [
+          "sci.crypt"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 157.745583972428,
+        "ivf_search_ms": 0.5207500071264803,
+        "exact_search_ms": 1.8140420434065163
+      },
+      {
+        "query": "which graphics card renders 3D polygons fastest",
+        "accepted": [
+          "comp.graphics",
+          "comp.sys.ibm.pc.hardware",
+          "comp.sys.mac.hardware"
+        ],
+        "ivf_on_topic": 0.8,
+        "exact_on_topic": 0.8,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 193.3961670147255,
+        "ivf_search_ms": 0.6150410044938326,
+        "exact_search_ms": 1.770041009876877
+      },
+      {
+        "query": "how to fix a leaking engine on my motorcycle",
+        "accepted": [
+          "rec.autos",
+          "rec.motorcycles"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 131.96679099928588,
+        "ivf_search_ms": 0.4978340002708137,
+        "exact_search_ms": 1.7906249850057065
+      },
+      {
+        "query": "who will win the hockey playoffs",
+        "accepted": [
+          "rec.sport.hockey"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 172.1558750141412,
+        "ivf_search_ms": 0.555582984816283,
+        "exact_search_ms": 1.7617500270716846
+      },
+      {
+        "query": "baseball pitcher's batting average this season",
+        "accepted": [
+          "rec.sport.baseball"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 4.226416000165045,
+        "ivf_search_ms": 0.47741702292114496,
+        "exact_search_ms": 1.6682500136084855
+      },
+      {
+        "query": "arguments for and against the existence of god",
+        "accepted": [
+          "alt.atheism",
+          "soc.religion.christian",
+          "talk.religion.misc"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 3.969125042203814,
+        "ivf_search_ms": 0.4717499832622707,
+        "exact_search_ms": 1.7791669815778732
+      },
+      {
+        "query": "gun control laws and the second amendment",
+        "accepted": [
+          "talk.politics.guns"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 4.167874983977526,
+        "ivf_search_ms": 0.4634580109268427,
+        "exact_search_ms": 1.7709160456433892
+      },
+      {
+        "query": "conflict in the middle east and israel",
+        "accepted": [
+          "talk.politics.mideast"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 4.07520798034966,
+        "ivf_search_ms": 0.38816704181954265,
+        "exact_search_ms": 1.7894579796120524
+      },
+      {
+        "query": "used monitor for sale, asking price",
+        "accepted": [
+          "misc.forsale"
+        ],
+        "ivf_on_topic": 0.8,
+        "exact_on_topic": 0.8,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 4.3301249970681965,
+        "ivf_search_ms": 0.5854580085724592,
+        "exact_search_ms": 1.5374579816125333
+      },
+      {
+        "query": "configuring X windows on unix",
+        "accepted": [
+          "comp.windows.x"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 4.589624993968755,
+        "ivf_search_ms": 0.4885829985141754,
+        "exact_search_ms": 1.714958983939141
+      },
+      {
+        "query": "windows 3.1 driver installation problem",
+        "accepted": [
+          "comp.os.ms-windows.misc",
+          "comp.sys.ibm.pc.hardware"
+        ],
+        "ivf_on_topic": 0.8,
+        "exact_on_topic": 0.8,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 4.5416250359267,
+        "ivf_search_ms": 0.43641700176522136,
+        "exact_search_ms": 1.6716659883968532
+      },
+      {
+        "query": "electronic circuit design with resistors and transistors",
+        "accepted": [
+          "sci.electronics"
+        ],
+        "ivf_on_topic": 1.0,
+        "exact_on_topic": 1.0,
+        "overlap_with_exact": 1.0,
+        "embed_ms": 4.279707965906709,
+        "ivf_search_ms": 0.43345900485292077,
+        "exact_search_ms": 1.6555829788558185
+      }
+    ],
+    "mean_ivf_on_topic": 0.9571428571428573,
+    "mean_exact_on_topic": 0.942857142857143,
+    "mean_overlap_with_exact": 0.9714285714285714,
+    "median_embed_ms": 4.565625014947727,
+    "median_ivf_search_ms": 0.49320849939249456,
+    "median_exact_search_ms": 1.7658955184742808
+  }
+}

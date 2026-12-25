@@ -87,7 +87,22 @@ It uses sentence-transformers (with torch) and scikit-learn, which are in `requi
 ```
 
 Posts shorter than 50 characters and exact duplicates are dropped; the model truncates each post to
-its first 256 tokens. The search interface is added in the next step of development.
+its first 256 tokens.
+
+Search it:
+
+```bash
+.venv/bin/python -m app search "how do rockets reach orbit" -k 5 --compare   # one query; --compare checks it against exact search
+.venv/bin/python -m app search "back pain treatment" --nprobe 16 --exact     # tune IVF, or force brute force
+.venv/bin/python -m app shell                                                # interactive; type :help for :k, :nprobe, :exact, :compare
+.venv/bin/python -m app evaluate --text-queries                              # held-out recall/latency; writes app/results/
+```
+
+Each answer lists rank, cosine similarity, newsgroup and the start of the post, plus the time spent
+embedding the query and the time spent in the index search. Measured on this corpus (500 held-out posts as
+queries, 17,325 indexed): IVF with `nprobe=16` returns 97% of the exact top-10 and is 2.4x faster than brute
+force for the index search; `nprobe=8` gives 92% at 4.4x. Results, plot and caveats:
+`app/results/summary.md`, `app/results/recall_vs_latency.png`, `DESIGN.md` section 7.
 
 ## Testing
 
