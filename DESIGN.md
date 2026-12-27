@@ -2,7 +2,7 @@
 
 Covers: architecture, algorithms, design decisions, complexity analysis, limitations.
 Status of this document: describes what is implemented today (store, metrics, flat, k-means,
-IVF with its optimised scan paths, persistence, CLI, benchmark harness, IVF benchmark results, semantic-search application). New algorithms are added here as they land.
+IVF with its optimised scan paths, HNSW build and search (no persistence, CLI or sweeps yet), persistence, CLI, benchmark harness, IVF benchmark results, semantic-search application). New algorithms are added here as they land.
 
 Notation: N stored vectors, D dimensions, Q queries, K results per query,
 L = `nlist`, P = `nprobe`.
@@ -40,11 +40,12 @@ vectorforge/        library package
     flat.py         FlatIndex, exact search (depends on base, topk)
     kmeans.py       kmeans(), assign() (depends on metrics)
     ivf.py          IVFIndex (depends on base, kmeans, topk)
+    hnsw.py         HNSWIndex (depends on base, metrics, store)
 app/                semantic-search application (corpus, embedder, ingest, search, evaluate, __main__); needs
                     requirements.txt; derived files go to app/data/ (git-ignored)
-tests/              pytest suites: test_core, test_ivf, test_optimisations, test_persistence, test_cli, test_bench,
+tests/              pytest suites: test_core, test_ivf, test_optimisations, test_hnsw, test_persistence, test_cli, test_bench,
                     test_plot, test_app, test_app_search (app_helpers.py holds the fake embedder they share)
-bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py, optimise.py);
+bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py, optimise.py, hnsw_baseline.py);
                     run_day3_sweeps.sh reproduces results/ (json/csv per sweep, plots/, summary.md);
                     results/before_optimisation/ keeps the earlier sweep outputs
 reports/            daily study reports (not part of the library)
@@ -59,6 +60,7 @@ reports/            daily study reports (not part of the library)
 | `index/flat.py` | Exact brute-force baseline |
 | `index/kmeans.py` | k-means++ init and Lloyd iterations |
 | `index/ivf.py` | IVF-Flat approximate index |
+| `index/hnsw.py` | HNSW approximate index: layered graph, level sampling, insertion, layer search |
 | `persistence.py` | `.npz` save/load, per-index state |
 | `cli.py` | `build` / `search` / `info` commands |
 | `bench/datasets.py` | Seeded synthetic datasets (clustered, overlapping, gaussian) |
@@ -67,6 +69,7 @@ reports/            daily study reports (not part of the library)
 | `bench/plot.py` | Plots and `summary.md` generated from the result files |
 | `bench/overhead.py` | cProfile breakdown of one IVF query (small vs large N) |
 | `bench/optimise.py` | Before/after timings and result-row comparison for the Day 6 optimisations |
+| `bench/hnsw_baseline.py` | Diagnostic: HNSW recall vs `ef_search` and layer-0 reachability (Day 8) |
 | `app/corpus.py` | Load 20 Newsgroups; drop short posts and duplicates; number the rest |
 | `app/embedder.py` | `Embedder` interface and the sentence-transformers implementation |
 | `app/ingest.py` | Corpus -> cached embeddings -> cosine IVF index -> files in `app/data/` |
@@ -86,6 +89,7 @@ uses sentence-transformers (with torch) and scikit-learn (dataset download only)
 | Top-K behaviour | `topk.py` |
 | Validation of inserted data | `store.py` |
 | IVF behaviour | `index/ivf.py` |
+| HNSW behaviour (neighbour choice, descent, layer search) | `index/hnsw.py` (`_select_neighbours`, `_descend`, `_search_layer`) |
 | Clustering | `index/kmeans.py` |
 | File format | `persistence.py` |
 | Benchmark protocol / metrics | `bench/evaluate.py` |
@@ -149,7 +153,27 @@ differences send the run to a different but equally good local minimum (section 
 - P = L reproduces exact search (verified by test); smaller P trades recall for speed.
 - Cosine: clustering uses L2-normalised vectors. Centroids are ranked with the index metric.
 
-### 2.6 Benchmark protocol (`bench/`)
+### 2.6 HNSW (`index/hnsw.py`)
+Graph index (Malkov & Yashunin 2016). Every vector is a node on layer 0; a node also appears on layers
+1..l, where l = floor(-ln U / ln M) for U uniform in (0, 1], so P(l >= i) = M^-i and each layer holds about
+1/M of the one below (skip-list style). Each node keeps a neighbour list per layer it is on: at most M
+links on layers >= 1 and 2M on layer 0.
+
+- **Insert (`_insert`)**: draw the level, walk greedily from the entry point down to the node's level
+  (`_descend`, one candidate per layer), then on each layer from there to 0 run `_search_layer` with
+  `ef_construction` candidates, link the new node to the M chosen (`_select_neighbours`), add the reverse
+  links, and trim any neighbour that now exceeds its cap to its closest `cap` (`_shrink`). A node above the
+  current top layer becomes the entry point.
+- **`_search_layer(q, entries, ef, layer)`**: best-first search. A min-heap of nodes to expand and a max-heap of
+  the `ef` best found; neighbour distances are computed in one metric call per expanded node; it stops when the
+  nearest unexpanded node is already farther than the worst kept result.
+- **Search**: `_descend` to layer 1, then `_search_layer` on layer 0 with `ef = max(ef_search, k)`, return the k nearest.
+  `ef_search` is the recall/speed dial. Missing results are padded with row -1 / distance inf, as in IVF.
+- **Neighbour choice (Day 8)**: the M closest candidates. The paper's diversity heuristic is not implemented yet;
+  it is isolated in `_select_neighbours`.
+- Seeded: the same seed gives the same levels and the same graph.
+
+### 2.7 Benchmark protocol (`bench/`)
 - Ground truth: exact top-K from `FlatIndex` on the same vectors and metric.
 - Recall@K = |exact ∩ approx| / K, averaged over queries; padding (-1) never counts; order is ignored.
 - Latency: queries issued one per `search()` call after a 5-query warm-up; mean, p50, p95 reported.
@@ -172,6 +196,8 @@ differences send the run to a different but equally good local minimum (section 
 | IVF keeps a list-ordered copy of the vectors (`list_vectors`) and their norms, rebuilt on load, not saved | Candidate access was about half of query time at N=100,000 (91 µs of the gather vs 1.5 µs for views, 13 µs as one sequential copy, 200 varied queries): scattered rows miss the cache | Index memory roughly doubles (a second copy of the vectors); a little extra time at load |
 | Two IVF scan paths chosen by `queries·nprobe/nlist` | Batch path amortises Python overhead and matmul setup when lists are shared; it loses when they are not | Two code paths to keep equal (a test asserts same rows) |
 | Per-vector norms precomputed once (`vector_stats`) | Recomputing candidate norms was 12 of 22 µs per query distance step | 4 bytes per vector |
+| HNSW neighbour lists are Python lists during build (`links[row][layer]`) | Insert appends and trims constantly; lists are the simplest correct structure | Larger than packed arrays; `memory_bytes()` reports the packed size, not the Python-object size |
+| HNSW neighbour choice isolated in `_select_neighbours`, simple rule first | The heuristic can be added and measured against the baseline (section 11) without touching insert or search | The Day 8 graph can leave nodes unreachable (section 11) |
 | IVF lists as CSR arrays (`order` + `offsets`) | Compact, fast to save, no per-list Python objects | Not cheaply extendable (see 5) |
 | k-means on a sample for large N | Centroid quality saturates; build cost stays bounded | Slightly worse centroids than full-data training |
 | `.npz`, `allow_pickle=False`, write-then-rename | Loading cannot execute code; crash cannot corrupt an existing file | Ids limited to JSON types |
@@ -196,6 +222,7 @@ Time (distance computations dominate):
 | k-means Lloyd | O(iters·n·k·D) | each iteration: assign O(n·k·D), update O(n·D) |
 | IVF build | O(iters·m·L·D + N·L·D + N log N) | m = min(N, 50,000); the N log N is the sort into lists |
 | IVF search per query | O(L·D + P·(N/L)·D) | assumes balanced lists |
+| HNSW insert / search | about O(ef · M · D · log N) per operation | expected, from the paper; not fitted to our measurements. The number of layers is about log_M N |
 | Save / load | O(N·D) I/O | |
 
 IVF speed-up over flat in *distance computations* is about N / (L + P·N/L). With L ≈ √N this is
@@ -214,6 +241,7 @@ Memory (bytes):
 | IVF `offsets` | 8·(L+1) |
 | IVF `list_vectors` (list-ordered copy) | 4·N·D (same as the vectors themselves) |
 | IVF `list_stats` (norms in list order) | 4·N (none for dot) |
+| HNSW links, levels, norms | 8 per link (at most 2M per node on layer 0, at most M on each upper layer the node is on), 8 per node for its level, 4 per vector for norms; packed size reported by `memory_bytes()` (mean layer-0 degree measured at 22-25 for M = 16) |
 | Search scratch | Flat: 4·block·N for the distance block; IVF: candidates of P lists per query |
 
 ## 5. Limitations
@@ -248,6 +276,8 @@ Memory (bytes):
 - **Timing noise:** reported latencies reproduce to about 5-12% (median) between independent runs, with
   occasional outliers; speedup differences below roughly 20-30% between configurations are not
   meaningful (section 6.4).
+- **HNSW (Day 8) is not complete:** no save/load, no CLI, not in the benchmark registry, no dynamic insert/delete, and the
+  neighbour rule can leave nodes unreachable (section 11). Search runs in a Python loop, so build is slow (about 4-6 s for 5,000 x 128).
 - **Only IVF is benchmarked so far.** HNSW and PQ comparisons, and a memory-versus-accuracy trade-off
   plot (IVF-Flat's index is about as large as the vectors, 102-109%, whatever the setting, so memory barely varies), come with those algorithms.
 
@@ -475,8 +505,9 @@ the index code.
 
 Benchmark scope against the required minimum: sizes 1,000 / 10,000 / 100,000 and D = 128 are covered for IVF-Flat on
 synthetic data (section 6), and D = 384 on real embeddings at 17,325 vectors (section 7). The 1,000,000-vector
-benchmark, multithreading, dynamic insert/delete, metadata filtering and quantisation are not implemented; HNSW is
-not implemented either, so IVF-Flat is the only ANN algorithm (section 5, last item).
+benchmark, multithreading, dynamic insert/delete, metadata filtering and quantisation are not implemented. HNSW is a
+second ANN algorithm in the library (`index/hnsw.py`, tests in `test_hnsw.py`) but is not yet saved, exposed in the CLI or
+benchmarked, so the benchmark requirement is met by IVF-Flat alone (sections 5 and 11).
 
 ## 10. Reproducing the results
 
@@ -490,3 +521,47 @@ sh bench/run_day3_sweeps.sh && .venv/bin/python -m bench.plot     # section 6 (a
 Recall figures reproduce exactly for a given seed on the same NumPy version; latency figures vary by roughly
 5-12% (section 6.4). The `before` half of section 8.3 was measured with the earlier code and cannot be re-created
 from the current code; it is stored in `bench/results/optimise_before.json`.
+
+## 11. HNSW baseline (Day 8): simple neighbour rule
+
+Source: `python -m bench.hnsw_baseline` (a diagnostic; the parameter sweeps against brute force come with Day 10).
+Setup: Euclidean, K = 10, M = 16, `ef_construction` = 100, 5,000 vectors of D = 128 from `bench.datasets`
+(seed 0), 100 queries, exact search as ground truth, one machine (see section 6). Recall is deterministic for the seed;
+build times vary run to run.
+
+| ef_search | recall@10, overlapping | recall@10, gaussian |
+|---|---|---|
+| 10 | 0.781 | 0.493 |
+| 20 | 0.850 | 0.628 |
+| 50 | 0.941 | 0.824 |
+| 100 | 0.961 | 0.925 |
+| 200 | 0.991 | 0.972 |
+
+Build took 3.8 s (overlapping) and 6.0 s (gaussian); 3 layers in both; the number of rows with a layer-1 level was 309 of
+5,000 (about 6%, against the expected 1/M = 6.25%).
+
+### 11.1 What this shows
+
+- **`ef_search` is the dial**: recall rises monotonically with it, and the harder (structureless) data needs a larger
+  `ef_search` for the same recall, as with IVF's `nprobe`.
+- **The simple neighbour rule can disconnect the graph.** On the Gaussian set 19 of 5,000 nodes cannot be reached
+  from the entry point along layer-0 links. On 12 well-separated clusters (N = 2,000, D = 32, M = 8) 351 nodes, a whole
+  cluster, were unreachable (1,649 of 2,000 reachable; 11 of 12 clusters reached), and recall@10 was 0.930 at
+  `ef_search` = 200 (60 queries), against 0.99 on the connected overlapping set above. In an exploratory run on this
+  same data (not in the script), starting the layer-0 search at each query's true nearest neighbour gave 0.977, so
+  the layer search itself works and most of the loss is in the graph.
+- **Cause (hypothesis, not yet tested):** choosing the M closest candidates links a node only to its own dense
+  neighbourhood and, after trimming, can drop the links that used to cross between neighbourhoods. The paper's
+  diversity heuristic (planned for Day 9) addresses exactly this; Day 9 will re-run this script to check.
+- Not measured yet: latency and speedup against brute force, build time at 10k-100k, sensitivity to M and
+  `ef_construction`, memory in bytes at scale.
+
+### 11.2 Tests (`tests/test_hnsw.py`, 24 tests)
+
+Graph invariants (degree caps, no self-loops or duplicates, neighbours exist on their layer, entry point on the top layer),
+geometric level sampling (P(level >= i) = M^-i within 0.01), thinner upper layers, seeded determinism, `_search_layer` output
+(sorted, unique, true distances, never more than `ef`), the greedy descent (never ends farther than it started; `search`
+uses it), exactness on a complete graph, recall vs `FlatIndex` for three metrics (measured 0.996 / 1.0 / 0.996, asserted
+at >= 0.98), monotone recall in `ef_search`, padding for `k > N`, and error cases. Seven deliberate breakages of the
+code (no reverse links, no trimming, inverted stop test, farthest-neighbour choice, no descent, non-geometric levels,
+`ef` ignoring `k`) were each caught; the first run missed "no descent", which led to the `_descend` method and its tests.

@@ -16,10 +16,11 @@ indexes so that trade-off can be measured.
 - Cosine, Euclidean and dot-product metrics implemented from scratch
 - `FlatIndex`: exact brute-force search (baseline)
 - `IVFIndex`: inverted-file ANN index with its own k-means clustering (keeps a list-ordered copy of the vectors for fast scans, so it uses about as much memory as the vectors themselves)
-- Configurable top-K; save/load to a single `.npz` file
+- `HNSWIndex`: hierarchical navigable small-world graph (library only so far: no save/load, CLI or benchmark sweeps yet)
+- Configurable top-K; save/load to a single `.npz` file (`FlatIndex` and `IVFIndex`)
 - CLI: `build`, `search`, `info`
 
-Scope: one ANN algorithm (IVF-Flat). Indexes are built once from a complete store; there is no insert or delete after
+Scope: two ANN algorithms, IVF-Flat (saved, CLI, benchmarked) and HNSW (build and search in the library only). Indexes are built once from a complete store; there is no insert or delete after
 build. Known limits and their measured effects are listed in `DESIGN.md` section 5.
 
 ## Demo video
