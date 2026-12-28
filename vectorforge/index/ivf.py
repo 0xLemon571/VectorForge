@@ -11,6 +11,9 @@ Layout: besides `order`/`offsets`, the index keeps `list_vectors`, a copy of the
         contiguous read instead of a gather of scattered rows (measured at N=100,000: 91 us vs
         1.5 us per query for the candidate access). The price is memory: the copy roughly doubles
         what the index holds. It is derived data: not saved, rebuilt by `prepare_layout()` on load.
+        `list_copy=False` turns the copy off (default True): candidates are then gathered from the store
+        through `order` at query time, the index holds only centroids, `order`, `offsets` and the norms,
+        and searches are slower (measured in DESIGN.md section 8.6). Answers are the same either way.
 
 Batches: with enough queries per list, search() switches to a list-major path (each probed list
         is scanned once for all the queries that probe it, one matrix multiply per list).
@@ -51,16 +54,18 @@ class IVFIndex(Index):
         max_train_points: int = 50_000,
         kmeans_iters: int = 25,
         seed: int = 0,
+        list_copy: bool = True,
     ):
         super().__init__(metric)
         if nlist < 1 or nprobe < 1:
             raise ValueError("nlist and nprobe must be >= 1")
         self.nlist, self.nprobe = nlist, nprobe
         self.max_train_points, self.kmeans_iters, self.seed = max_train_points, kmeans_iters, seed
+        self.list_copy = list_copy
         self.centroids: np.ndarray | None = None
         self.order: np.ndarray | None = None
         self.offsets: np.ndarray | None = None
-        self.list_vectors: np.ndarray | None = None  # vectors grouped by list (derived; see module doc)
+        self.list_vectors: np.ndarray | None = None  # vectors grouped by list (derived; None if list_copy=False)
         self.list_stats: np.ndarray | None = None    # per-vector norms in the same order
 
     def _geometry(self, x: np.ndarray) -> np.ndarray:
@@ -87,9 +92,16 @@ class IVFIndex(Index):
         return self
 
     def prepare_layout(self) -> None:
-        """Build the list-ordered vector copy and norms from `order` (call after loading saved state)."""
-        self.list_vectors = np.ascontiguousarray(self.store.vectors[self.order])
-        self.list_stats = vector_stats(self.metric_name, self.list_vectors)
+        """Build the list-ordered norms, and the vector copy unless `list_copy` is False (call after loading)."""
+        grouped = np.ascontiguousarray(self.store.vectors[self.order])
+        self.list_stats = vector_stats(self.metric_name, grouped)
+        self.list_vectors = grouped if self.list_copy else None   # `grouped` is dropped when not kept
+
+    def _candidates(self, a: int, b: int) -> np.ndarray:
+        """Vectors of list positions a:b: a view of the copy, or a gather from the store without it."""
+        if self.list_vectors is not None:
+            return self.list_vectors[a:b]
+        return self.store.vectors[self.order[a:b]]
 
     def list_sizes(self) -> np.ndarray:
         return np.diff(self.offsets)
@@ -97,7 +109,7 @@ class IVFIndex(Index):
     def search(self, queries: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
         """Rows are padded with -1 (distance inf) if fewer than k candidates were probed."""
         queries = self._check_ready(queries)
-        if self.centroids is None or self.list_vectors is None:
+        if self.centroids is None or self.order is None:
             raise RuntimeError("index not built; call build(store) first")
         if k < 1:
             raise ValueError("k must be >= 1")
@@ -122,11 +134,12 @@ class IVFIndex(Index):
             spans = [(off[c], off[c + 1]) for c in lists]
             if len(spans) == 1:
                 a, b = spans[0]
-                cand, x, st = order[a:b], lv[a:b], None if ls is None else ls[a:b]
+                cand, st = order[a:b], None if ls is None else ls[a:b]
+                x = self._candidates(a, b)
             else:
                 cand = np.concatenate([order[a:b] for a, b in spans])
-                x = np.concatenate([lv[a:b] for a, b in spans])
                 st = None if ls is None else np.concatenate([ls[a:b] for a, b in spans])
+                x = np.concatenate([lv[a:b] for a, b in spans]) if lv is not None else self.store.vectors[cand]
             if len(cand) == 0:
                 continue
             idx, d = smallest_k(self.metric(queries[qi : qi + 1], x, st), k)
@@ -141,7 +154,7 @@ class IVFIndex(Index):
         so the padding convention matches the one-query path.
         """
         nq, nprobe = probe_lists.shape
-        lv, ls, order, off = self.list_vectors, self.list_stats, self.order, self.offsets
+        ls, order, off = self.list_stats, self.order, self.offsets
         slot_d = np.full((nq, nprobe * k), np.inf, dtype=np.float32)
         slot_r = np.full((nq, nprobe * k), -1, dtype=np.int64)
 
@@ -158,7 +171,7 @@ class IVFIndex(Index):
                 continue
             members = by_list[s:e]
             qs, slots = pair_query[members], pair_slot[members]
-            d = self.metric(queries[qs], lv[a:b], None if ls is None else ls[a:b])
+            d = self.metric(queries[qs], self._candidates(a, b), None if ls is None else ls[a:b])
             kc = min(k, b - a)
             idx, dd = smallest_k(d, kc)
             cols = slots[:, None] * k + np.arange(kc)[None, :]

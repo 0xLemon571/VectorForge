@@ -19,7 +19,7 @@ import time
 import numpy as np
 
 from vectorforge import VectorStore
-from vectorforge.index import FlatIndex, IVFIndex
+from vectorforge.index import FlatIndex, HNSWIndex, IVFIndex
 from vectorforge.index.base import Index
 
 MB = 1024 * 1024
@@ -29,6 +29,7 @@ MB = 1024 * 1024
 ALGORITHMS: dict[str, tuple[type[Index], tuple[str, ...], tuple[str, ...]]] = {
     "flat": (FlatIndex, (), ()),
     "ivf": (IVFIndex, ("nlist",), ("nprobe",)),
+    "hnsw": (HNSWIndex, ("M", "ef_construction"), ("ef_search",)),
 }
 
 

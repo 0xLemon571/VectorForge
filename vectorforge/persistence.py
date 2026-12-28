@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vectorforge.index import FlatIndex, IVFIndex
+from vectorforge.index import FlatIndex, HNSWIndex, IVFIndex
 from vectorforge.index.base import Index
 from vectorforge.store import VectorStore
 
@@ -22,7 +22,12 @@ FORMAT_VERSION = 1
 
 def _ivf_params(i: IVFIndex) -> dict:
     return {"nlist": i.nlist, "nprobe": i.nprobe, "max_train_points": i.max_train_points,
-            "kmeans_iters": i.kmeans_iters, "seed": i.seed}
+            "kmeans_iters": i.kmeans_iters, "seed": i.seed, "list_copy": i.list_copy}
+
+
+def _hnsw_params(i: HNSWIndex) -> dict:
+    return {"M": i.M, "ef_construction": i.ef_construction, "ef_search": i.ef_search, "seed": i.seed,
+            "heuristic": i.heuristic, "keep_pruned": i.keep_pruned}
 
 
 def save_index(index: Index, path: str | Path) -> None:
@@ -34,6 +39,10 @@ def save_index(index: Index, path: str | Path) -> None:
     if isinstance(index, IVFIndex):
         meta["params"] = _ivf_params(index)
         arrays.update(centroids=index.centroids, order=index.order, offsets=index.offsets)
+    elif isinstance(index, HNSWIndex):
+        meta["params"] = _hnsw_params(index)
+        meta["entry"], meta["max_level"] = index.entry, index.max_level
+        arrays.update(index.to_arrays())
     elif not isinstance(index, FlatIndex):
         raise TypeError(f"no persistence support for {type(index).__name__}")
     path = Path(path)
@@ -59,4 +68,7 @@ def load_index(path: str | Path) -> Index:
             index.centroids, index.order, index.offsets = z["centroids"], z["order"], z["offsets"]
             index.prepare_layout()  # the list-ordered vector copy is derived, so it is not stored
             return index
+        if meta["type"] == "HNSWIndex":
+            return HNSWIndex(meta["metric"], **meta["params"]).restore(
+                store, z["levels"], z["link_counts"], z["link_data"], meta["entry"], meta["max_level"])
         raise ValueError(f"unknown index type {meta['type']!r}")

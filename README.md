@@ -15,12 +15,12 @@ indexes so that trade-off can be measured.
 - Vector store with unique ids (int or str) and configurable dimension; bulk insertion
 - Cosine, Euclidean and dot-product metrics implemented from scratch
 - `FlatIndex`: exact brute-force search (baseline)
-- `IVFIndex`: inverted-file ANN index with its own k-means clustering (keeps a list-ordered copy of the vectors for fast scans, so it uses about as much memory as the vectors themselves)
-- `HNSWIndex`: hierarchical navigable small-world graph (library only so far: no save/load, CLI or benchmark sweeps yet)
-- Configurable top-K; save/load to a single `.npz` file (`FlatIndex` and `IVFIndex`)
+- `IVFIndex`: inverted-file ANN index with its own k-means clustering (by default keeps a list-ordered copy of the vectors for fast scans, so it uses about as much memory as the vectors themselves; `list_copy=False` / `--no-list-copy` turns that off: about 3% of the memory, single queries about 2x slower at 100,000 vectors)
+- `HNSWIndex`: hierarchical navigable small-world graph with the paper's neighbour-selection heuristic
+- Configurable top-K; save/load to a single `.npz` file (all three indexes)
 - CLI: `build`, `search`, `info`
 
-Scope: two ANN algorithms, IVF-Flat (saved, CLI, benchmarked) and HNSW (build and search in the library only). Indexes are built once from a complete store; there is no insert or delete after
+Scope: two ANN algorithms, IVF-Flat and HNSW. Indexes are built once from a complete store; there is no insert or delete after
 build. Known limits and their measured effects are listed in `DESIGN.md` section 5.
 
 ## Demo video
@@ -68,12 +68,21 @@ CLI (vectors come from a `.npy` array of shape `(n, D)`):
 .venv/bin/python -m vectorforge build  --vectors data.npy --index ivf --metric cosine --nlist 64 --out index.npz
 .venv/bin/python -m vectorforge search --index index.npz --id 42 -k 5 --nprobe 8
 .venv/bin/python -m vectorforge info   --index index.npz
+
+# HNSW instead of IVF
+.venv/bin/python -m vectorforge build  --vectors data.npy --index hnsw --M 16 --ef-construction 100 --out hnsw.npz
+.venv/bin/python -m vectorforge search --index hnsw.npz --id 42 -k 5 --ef-search 100
 ```
 
 ## Configuration
 
-IVF parameters: `nlist` (number of clusters; more = faster scans, slower build) and
-`nprobe` (clusters scanned per query; more = higher recall, slower search).
+HNSW parameters: `M` (links per node, 2M on the bottom layer; more = better recall, more memory, slower build),
+`ef_construction` (candidates examined while building; more = better graph, slower build) and `ef_search` (candidates
+examined per query; the recall/speed dial, like `nprobe`). Building HNSW is slow (pure Python): see `DESIGN.md` section 12.
+
+IVF parameters: `nlist` (number of clusters; more = faster scans, slower build),
+`nprobe` (clusters scanned per query; more = higher recall, slower search) and `list_copy`
+(default `True`; `False` trades search speed for memory, see `DESIGN.md` section 8.6).
 
 ## Benchmarking
 

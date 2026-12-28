@@ -109,13 +109,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--algo", choices=sorted(ALGORITHMS), default="ivf")
     p.add_argument("--nlist", type=int, nargs="+", default=[32])
     p.add_argument("--nprobe", type=int, nargs="+", default=[1, 2, 4, 8])
+    p.add_argument("--M", type=int, nargs="+", default=[16], help="HNSW: links per node")
+    p.add_argument("--ef-construction", type=int, nargs="+", default=[100], help="HNSW: build candidate-list size")
+    p.add_argument("--ef-search", type=int, nargs="+", default=[10, 20, 50, 100, 200], help="HNSW: query candidate-list size")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--repeats", type=int, default=3, help="timing passes per measurement (median reported)")
     p.add_argument("--out", required=True, help="output path without extension")
     a = p.parse_args(argv)
 
-    build_grid = {"nlist": a.nlist} if a.algo == "ivf" else {}
-    search_grid = {"nprobe": a.nprobe} if a.algo == "ivf" else {}
+    build_grid = {"ivf": {"nlist": a.nlist}, "hnsw": {"M": a.M, "ef_construction": a.ef_construction}}.get(a.algo, {})
+    search_grid = {"ivf": {"nprobe": a.nprobe}, "hnsw": {"ef_search": a.ef_search}}.get(a.algo, {})
     rows: list[dict] = []
     for n in a.sizes:
         print(f"[{a.kind} n={n} dim={a.dim}] {a.algo} ...", flush=True)

@@ -243,3 +243,126 @@ def test_memory_bytes_counts_links_levels_and_norms(built):
     assert h.memory_bytes() == 8 * n_links + 8 * len(store) + 4 * len(store)
     assert h.memory_bytes() > 0
     assert math.isclose(h.level_mult, 1 / math.log(8))
+
+
+# ---- neighbour-selection heuristic (Day 9) ----------------------------------------------------
+
+def reference_select(h, node_vec, cand_rows, m, keep_pruned):
+    """Straight transcription of the paper's heuristic, one pair at a time (no matrix tricks)."""
+    def d(a, b):
+        return float(h.metric(np.asarray(a, dtype=np.float32)[None], np.asarray(b, dtype=np.float32)[None])[0, 0])
+    vecs = h.store.vectors
+    cands = sorted(((d(node_vec, vecs[r]), r) for r in cand_rows))
+    chosen, skipped = [], []
+    for d_q, r in cands:
+        if len(chosen) >= m:
+            break
+        if all(d_q < d(vecs[r], vecs[c]) for c in chosen):
+            chosen.append(r)
+        else:
+            skipped.append(r)
+    if keep_pruned:
+        chosen += skipped[: m - len(chosen)]
+    return cands, chosen
+
+
+@pytest.mark.parametrize("metric", ["euclidean", "cosine", "dot"])
+@pytest.mark.parametrize("keep_pruned", [True, False])
+def test_heuristic_matches_a_plain_reference(metric, keep_pruned):
+    store, q = make_store(300, dim=12, n_queries=10)
+    h = HNSWIndex(metric, M=6, ef_construction=30, keep_pruned=keep_pruned).build(store)
+    rng = np.random.default_rng(0)
+    for qi in range(10):
+        cand_rows = rng.choice(300, size=40, replace=False).tolist()
+        cands, expected = reference_select(h, q[qi], cand_rows, 6, keep_pruned)
+        # use the same distances the index would have computed for the candidates
+        got = h._select_neighbours([(float(h._dist(q[qi], [r])[0]), r) for _, r in cands], 6)
+        assert got == expected
+
+
+def test_heuristic_skips_a_shadowed_candidate_by_hand():
+    store = VectorStore(2)
+    # node at the origin; A and B lie in the same direction (B is nearer to A than to the node); C is elsewhere
+    store.add_batch(["A", "B", "C"], np.array([[1.0, 0.0], [1.2, 0.1], [0.0, 2.0]]))
+    cands = [(1.0, 0), (1.204, 1), (2.0, 2)]                      # (distance to origin, row), nearest first
+    simple = HNSWIndex(M=2, heuristic=False).build(store)
+    assert simple._select_neighbours(cands, 2) == [0, 1]           # plain rule: the two closest
+    heur = HNSWIndex(M=2, keep_pruned=False).build(store)
+    assert heur._select_neighbours(cands, 2) == [0, 2]             # B is shadowed by A, C adds a new direction
+    assert HNSWIndex(M=3).build(store)._select_neighbours(cands, 3) == [0, 2, 1]   # keep_pruned appends B last
+
+
+def test_heuristic_selection_properties():
+    store, q = make_store(400, dim=10)
+    h = HNSWIndex(M=5, ef_construction=40).build(store)
+    for qi in range(10):
+        rows = list(range(qi * 20, qi * 20 + 30))
+        d = h._dist(q[qi], rows)
+        cands = sorted(zip(d.tolist(), rows))
+        for m in (1, 5, 12):
+            got = h._select_neighbours(cands, m)
+            assert len(got) == min(m, len(cands)) and len(set(got)) == len(got)    # keep_pruned fills up to m
+            assert set(got) <= set(rows) and got[0] == cands[0][1]                 # nearest is always kept
+
+
+def test_shrink_returns_cap_entries_that_were_neighbours():
+    store, _ = make_store(200, dim=8)
+    h = HNSWIndex(M=4, ef_construction=30).build(store)
+    nbrs = list(range(1, 25))
+    out = h._shrink(0, nbrs, 8)
+    assert len(out) == 8 and set(out) <= set(nbrs)
+    plain = HNSWIndex(M=4, heuristic=False).build(store)
+    d = plain._dist(store.vectors[0], nbrs)
+    assert plain._shrink(0, nbrs, 8) == [nbrs[i] for i in np.argsort(d, kind="stable")[:8]]
+
+
+def separated_clusters(n=2000, dim=32, seed=1):
+    rng = np.random.default_rng(seed)
+    label = rng.integers(0, 12, n)
+    centres = rng.normal(size=(12, dim)) * 3
+    x = (centres[label] + rng.normal(size=(n, dim))).astype(np.float32)
+    q = (centres[rng.integers(0, 12, 60)] + rng.normal(size=(60, dim))).astype(np.float32)
+    store = VectorStore(dim)
+    store.add_batch(list(range(n)), x)
+    return store, q
+
+
+def reachable_count(h):
+    seen, stack = {h.entry}, [h.entry]
+    while stack:
+        for v in h.links[stack.pop()][0]:
+            if v not in seen:
+                seen.add(v)
+                stack.append(v)
+    return len(seen)
+
+
+def test_heuristic_keeps_separated_clusters_connected_and_the_simple_rule_does_not():
+    store, q = separated_clusters()
+    exact, _ = FlatIndex().build(store).search(q, 10)
+    simple = HNSWIndex(M=8, ef_construction=64, ef_search=200, heuristic=False).build(store)
+    heur = HNSWIndex(M=8, ef_construction=64, ef_search=200).build(store)
+    # measured: simple reaches 1649 of 2000 nodes (recall 0.930), the heuristic reaches all 2000 (recall 1.000)
+    assert reachable_count(simple) < len(store)
+    assert reachable_count(heur) == len(store)
+    assert recall_at_k(exact, simple.search(q, 10)[0]) < 0.96
+    assert recall_at_k(exact, heur.search(q, 10)[0]) >= 0.99
+
+
+@pytest.mark.parametrize("heuristic", [True, False])
+def test_degree_and_layer_invariants_hold_for_both_rules(heuristic):
+    store, _ = make_store(500, dim=12)
+    h = HNSWIndex(M=5, ef_construction=40, heuristic=heuristic).build(store)
+    for row in range(len(store)):
+        for layer, nbrs in enumerate(h.links[row]):
+            assert len(nbrs) <= (h.max_links0 if layer == 0 else h.M)
+            assert row not in nbrs and len(set(nbrs)) == len(nbrs)
+            assert all(h.levels[v] >= layer for v in nbrs)
+
+
+def test_shrink_uses_the_heuristic_when_it_is_on():
+    store = VectorStore(2)
+    # row 0 is the origin; neighbours: A (row 1) and B (row 2) in the same direction, C (row 3) elsewhere
+    store.add_batch(["o", "A", "B", "C"], np.array([[0.0, 0.0], [1.0, 0.0], [1.2, 0.1], [0.0, 2.0]]))
+    assert HNSWIndex(M=2, keep_pruned=False).build(store)._shrink(0, [1, 2, 3], 2) == [1, 3]
+    assert HNSWIndex(M=2, heuristic=False).build(store)._shrink(0, [1, 2, 3], 2) == [1, 2]

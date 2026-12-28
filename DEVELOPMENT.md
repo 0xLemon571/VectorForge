@@ -9,6 +9,9 @@ python3 -m venv .venv
 .venv/bin/python -m bench.run --help                      # benchmark harness
 .venv/bin/python -m bench.plot                            # plots + summary from bench/results
 .venv/bin/python -m bench.overhead                        # per-query IVF profile
+.venv/bin/python -m bench.list_copy                       # IVF with / without the list-ordered vector copy: memory and latency
+.venv/bin/python -m bench.run --algo hnsw --help                  # HNSW sweep options
+sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # HNSW sweeps (long: the 100k builds take minutes) and plots
 .venv/bin/python -m bench.hnsw_baseline                   # HNSW recall vs ef_search and graph reachability (diagnostic)
 .venv/bin/python -m bench.optimise --label after          # before/after timings (see --help); --compare prints the table
 .venv/bin/python -m app.ingest                            # build the search index into app/data/

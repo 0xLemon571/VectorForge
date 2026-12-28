@@ -22,14 +22,19 @@ reverse links, trimming any neighbour that ends up with too many links.
 Parameters: `M` links per node on upper layers (2*M on layer 0), `ef_construction` candidate-list size
 while building, `ef_search` candidate-list size while querying (the recall/speed dial, like IVF's nprobe).
 
-Day 8 scope: layered graph, level sampling, insertion, layer search, and a simple neighbour choice
-(the M closest candidates). The diversity heuristic from the paper is a separate step
-(`_select_neighbours`) so it can replace the simple rule without touching the rest.
+Neighbour choice (`_select_neighbours`): the simple rule links a node to its M closest candidates, which
+all tend to lie in the same dense neighbourhood, so links that would bridge to other regions are never
+made (or are trimmed away later) and parts of the graph can become unreachable. The paper's heuristic
+(Algorithm 4, `heuristic=True`, the default) walks the candidates nearest-first and keeps one only if it
+is closer to the new node than to every neighbour already kept: a candidate "shadowed" by an already
+chosen one adds no new direction. Skipped candidates are used last to fill up to M (`keep_pruned`).
+The same rule trims an overfull neighbour list. `heuristic=False` gives the plain rule (the Day 8 baseline).
 """
 
 from __future__ import annotations
 
 import heapq
+import itertools
 import math
 
 import numpy as np
@@ -47,6 +52,8 @@ class HNSWIndex(Index):
         ef_construction: int = 200,
         ef_search: int = 50,
         seed: int = 0,
+        heuristic: bool = True,
+        keep_pruned: bool = True,
     ):
         super().__init__(metric)
         if M < 2:
@@ -54,6 +61,7 @@ class HNSWIndex(Index):
         if ef_construction < 1 or ef_search < 1:
             raise ValueError("ef_construction and ef_search must be >= 1")
         self.M, self.ef_construction, self.ef_search, self.seed = M, ef_construction, ef_search, seed
+        self.heuristic, self.keep_pruned = heuristic, keep_pruned
         self.max_links0 = 2 * M          # layer 0 gets twice the links (paper's M_max0)
         self.level_mult = 1.0 / math.log(M)
         self.levels: list[int] = []                # top layer of every row
@@ -127,14 +135,39 @@ class HNSWIndex(Index):
         return eps
 
     def _select_neighbours(self, candidates: list[tuple[float, int]], m: int) -> list[int]:
-        """Pick up to m link targets from `candidates` ((dist, row), nearest first). Simple rule: the m closest."""
-        return [r for _, r in candidates[:m]]
+        """Pick up to m link targets from `candidates` ((dist to the new node, row), nearest first)."""
+        if not self.heuristic:
+            return [r for _, r in candidates[:m]]
+        rows = [r for _, r in candidates]
+        # One metric call gives every candidate-to-candidate distance (a c x c matrix) instead of one
+        # call per candidate: this step was 71% of build time when done row by row (measured, N=2,000).
+        idx = np.asarray(rows, dtype=np.intp)
+        stats = None if self._stats is None else self._stats[idx]
+        vecs = self.store.vectors[idx]
+        between = self.metric(vecs, vecs, stats)
+        chosen: list[int] = []          # positions in `candidates`
+        skipped: list[int] = []
+        # nearest[i] = distance from candidate i to the closest candidate chosen so far. Updating it when a
+        # candidate is chosen (one vector minimum) replaces a fancy-indexed min per candidate tested.
+        nearest = np.full(len(rows), np.inf, dtype=between.dtype)
+        for i, (d_to_node, _) in enumerate(candidates):
+            if len(chosen) >= m:
+                break
+            # Keep candidate i only if it is nearer to the node than to every neighbour chosen so far.
+            if d_to_node < nearest[i]:
+                chosen.append(i)
+                np.minimum(nearest, between[:, i], out=nearest)
+            else:
+                skipped.append(i)
+        if self.keep_pruned:                           # top up with the nearest skipped candidates
+            chosen.extend(skipped[: m - len(chosen)])
+        return [rows[i] for i in chosen]
 
     def _shrink(self, row: int, neighbours: list[int], cap: int) -> list[int]:
-        """Reduce `row`'s neighbour list to the `cap` nearest to `row` itself."""
+        """Reduce `row`'s neighbour list to `cap` entries, using the same rule as when linking."""
         d = self._dist(self.store.vectors[row], neighbours)
-        keep = np.argsort(d, kind="stable")[:cap]
-        return [neighbours[i] for i in keep]
+        order = np.argsort(d, kind="stable")
+        return self._select_neighbours([(float(d[i]), neighbours[i]) for i in order], cap)
 
     # ---- searching -------------------------------------------------------------------------------
 
@@ -183,6 +216,39 @@ class HNSWIndex(Index):
             rows[i, : len(found)] = [r for _, r in found]
             dists[i, : len(found)] = [d for d, _ in found]
         return rows, dists
+
+    # ---- saving and loading (the file format itself lives in persistence.py) ---------------------------
+
+    def to_arrays(self) -> dict[str, np.ndarray]:
+        """The graph as three flat int64 arrays: `levels` (top layer per row), `link_counts` (neighbour count of
+        every (row, layer) pair, rows in order and layers ascending) and `link_data` (all neighbour rows,
+        concatenated in that same order)."""
+        counts = np.fromiter((len(nbrs) for node in self.links for nbrs in node), dtype=np.int64)
+        flat = itertools.chain.from_iterable(nbrs for node in self.links for nbrs in node)
+        return {"levels": np.asarray(self.levels, dtype=np.int64), "link_counts": counts,
+                "link_data": np.fromiter(flat, dtype=np.int64, count=int(counts.sum()))}
+
+    def restore(self, store: VectorStore, levels: np.ndarray, link_counts: np.ndarray, link_data: np.ndarray,
+                entry: int, max_level: int) -> "HNSWIndex":
+        """Inverse of `to_arrays`. The norms are derived data and are recomputed here."""
+        if len(levels) != len(store) or len(link_counts) != int(levels.sum()) + len(levels):
+            raise ValueError("saved graph does not match the stored vectors")
+        if int(link_counts.sum()) != len(link_data):
+            raise ValueError("saved graph is inconsistent: link counts do not add up to the link data")
+        self.store = store
+        self.levels = levels.tolist()
+        data, ends = link_data.tolist(), np.cumsum(link_counts).tolist()
+        self.links, pair, start = [], 0, 0
+        for level in self.levels:
+            node = []
+            for _ in range(level + 1):
+                node.append(data[start:ends[pair]])
+                start, pair = ends[pair], pair + 1
+            self.links.append(node)
+        self.entry, self.max_level = int(entry), int(max_level)
+        self._stats = vector_stats(self.metric_name, store.vectors)
+        self._rng = np.random.default_rng(self.seed)
+        return self
 
     # ---- bookkeeping -----------------------------------------------------------------------------
 
