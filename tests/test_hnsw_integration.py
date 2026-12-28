@@ -110,6 +110,22 @@ def test_cli_build_info_search(tmp_path, capsys):
     assert load_index(idx).M == 6
 
 
+def test_cli_search_override_reaches_the_loaded_index(tmp_path, monkeypatch, capsys):
+    import vectorforge.cli as cli
+    _, x, _ = make(n=100, dim=8)
+    np.save(tmp_path / "v.npy", x)
+    idx = str(tmp_path / "h.npz")
+    assert main(["build", "--vectors", str(tmp_path / "v.npy"), "--index", "hnsw", "--M", "4",
+                 "--ef-construction", "20", "--ef-search", "5", "--out", idx]) == 0
+    seen = []
+    real = cli.load_index
+    monkeypatch.setattr(cli, "load_index", lambda path: seen.append(real(path)) or seen[-1])
+    assert main(["search", "--index", idx, "--id", "3", "-k", "2"]) == 0
+    assert seen[-1].ef_search == 5                                     # no override: the saved value
+    assert main(["search", "--index", idx, "--id", "3", "-k", "2", "--ef-search", "77"]) == 0
+    assert seen[-1].ef_search == 77
+
+
 def test_cli_build_defaults_to_the_documented_hnsw_parameters(tmp_path):
     _, x, _ = make(n=40, dim=8)
     np.save(tmp_path / "v.npy", x)
@@ -145,3 +161,4 @@ def test_bench_run_cli_writes_hnsw_results(tmp_path):
                        "--out", str(out)]) == 0
     rows = json.loads(out.with_suffix(".json").read_text())["rows"]
     assert [r["algo"] for r in rows] == ["flat", "hnsw", "hnsw"]
+    assert [(r["M"], r["ef_construction"], r["ef_search"]) for r in rows[1:]] == [(4, 20, 5), (4, 20, 20)]   # options reached the index

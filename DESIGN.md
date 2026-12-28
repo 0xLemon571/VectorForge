@@ -292,11 +292,12 @@ Memory (bytes):
 - **Timing noise:** reported latencies reproduce to about 5-12% (median) between independent runs, with
   occasional outliers; speedup differences below roughly 20-30% between configurations are not
   meaningful (section 6.4).
-- **HNSW is not complete:** no dynamic insert/delete. Insert and search
-  are Python loops, so build is slow (9-11 s for 5,000 x 128 with the heuristic; 100,000 vectors have not been tried).
-  With `heuristic=False` the graph can leave nodes unreachable (section 11).
-- **Only IVF is benchmarked so far.** HNSW and PQ comparisons, and a memory-versus-accuracy trade-off
-  plot (IVF-Flat's index is about as large as the vectors, 102-109%, whatever the setting, so memory barely varies), come with those algorithms.
+- **HNSW:** no dynamic insert/delete. Insert and search are Python loops, so a build takes 152-468 s at 100,000
+  vectors (section 12) against about 1 s for IVF, and HNSW is slower than IVF at every size tested. With
+  `heuristic=False` the graph can leave nodes unreachable (section 11). The random generator is not saved, so an
+  index loaded from disk would draw different levels for any vectors added later (no insertion after build exists yet).
+- **Only IVF-Flat and HNSW are benchmarked.** PQ comparisons and a combined memory-versus-accuracy plot come with PQ
+  (IVF-Flat's index is about as large as the vectors, 102-109%, whatever the setting; HNSW's is 20-80% depending on M).
 
 ## 6. Experimental results: IVF-Flat vs brute force
 
@@ -508,12 +509,12 @@ checks it (`pytest` runs all of them: 93 tests at the time of writing).
 | FR1 store vectors, unique ids, configurable dimension | `store.py` (`VectorStore(dim)`, int or str ids, duplicate ids rejected) | `test_core.py` (store add/get/growth/validation) | - |
 | FR2 cosine, Euclidean, dot from scratch | `metrics.py` | `test_core.py` (each metric against a naive reference; zero-vector and self-distance cases) | section 2.1; metric comparison in 6.5 |
 | FR3 brute-force search | `index/flat.py` | `test_core.py` (equals a full sort, 3 metrics) | exact baseline for every recall figure |
-| FR4 at least one ANN algorithm from scratch | `index/ivf.py` with `index/kmeans.py` (own k-means++ and Lloyd) | `test_ivf.py` (recall, full-probe exactness), `test_optimisations.py` | section 6 (synthetic), section 7 (real embeddings) |
+| FR4 at least one ANN algorithm from scratch | `index/ivf.py` with `index/kmeans.py` (own k-means++ and Lloyd); `index/hnsw.py` | `test_ivf.py`, `test_optimisations.py`, `test_hnsw.py` | section 6 (IVF, synthetic), section 7 (IVF, real embeddings), section 12 (HNSW) |
 | FR5 configurable top-K | `k` argument on every `search`; `-k` on the CLI; `topk.py` | `test_core.py`, `test_ivf.py`, `test_cli.py` | - |
 | FR6 bulk insert and index build | `VectorStore.add_batch`, `Index.build(store)`, `build` CLI command | `test_core.py`, `test_cli.py` | build times in section 6 and 8 |
-| FR7 save and load | `persistence.py` (`.npz`, no pickle, atomic write) | `test_persistence.py` (identical results after a round trip; layout rebuilt on load in `test_optimisations.py`) | - |
-| FR8 CLI / API / library | `python -m vectorforge {build,search,info}`; the Python API in the README; `python -m app` | `test_cli.py`, `test_app_search.py` | README usage examples were run as written |
-| FR9 benchmark ANN against brute force | `bench/` | `test_bench.py`, `test_plot.py` | section 6: 1k / 10k / 100k vectors, D = 128, recall@10, latency, build time, memory, speedup, nlist/nprobe sweeps, plots |
+| FR7 save and load | `persistence.py` (`.npz`, no pickle, atomic write) for Flat, IVF and HNSW | `test_persistence.py`, `test_hnsw_integration.py` (identical graph and results after a round trip; layout rebuilt on load in `test_optimisations.py`) | - |
+| FR8 CLI / API / library | `python -m vectorforge {build,search,info}`; the Python API in the README; `python -m app` | `test_cli.py`, `test_hnsw_integration.py`, `test_app_search.py` | README usage examples were run as written |
+| FR9 benchmark ANN against brute force | `bench/` | `test_bench.py`, `test_plot.py`, `test_hnsw_integration.py` | sections 6 and 12: 1k / 10k / 100k vectors, D = 128, recall@10, latency, build time, memory, speedup, nlist/nprobe and M/ef_construction/ef_search sweeps, plots |
 | FR10 practical application | `app/` semantic search over 20 Newsgroups | `test_app.py`, `test_app_search.py` (fake embedder, no torch needed) | section 7 (held-out recall and latency on real embeddings) |
 
 Library restriction: `vectorforge/` imports only NumPy and the standard library, and a search of
@@ -531,6 +532,7 @@ second ANN algorithm (`index/hnsw.py`), saved, exposed in the CLI and benchmarke
 ```bash
 .venv/bin/python -m pytest                          # tests
 sh bench/run_day3_sweeps.sh && .venv/bin/python -m bench.plot     # section 6 (about 2.5 minutes on the machine above)
+sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # section 12 (about 45 minutes: the 100,000-vector builds take 2.5-8 minutes each)
 .venv/bin/python -m bench.optimise --compare        # section 8.3 (needs both --label before and after runs on disk)
 .venv/bin/python -m app.ingest && .venv/bin/python -m app evaluate --text-queries   # section 7 (downloads the dataset and model)
 ```
@@ -586,8 +588,7 @@ Both graphs have 3 layers. 12 well-separated clusters (N = 2,000, D = 32, M = 8,
   `_select_neighbours` (profile at N = 2,000, 842,000 distance calls). Computing the candidate-to-candidate
   distances as one matrix per selection halved the build time; the chosen links are the same as the per-candidate version
   (a test compares both).
-- Not measured yet: latency and speedup against brute force, build time at 10k-100k, sensitivity to M and
-  `ef_construction`, memory in bytes at scale, `keep_pruned=False`.
+- Not measured: `keep_pruned=False`. Latency, speedup, build time at 10k-100k, M, `ef_construction` and memory: section 12.
 
 ### 11.2 Tests (`tests/test_hnsw.py`, 37 tests)
 
@@ -633,4 +634,70 @@ medians of repeated passes, one run; the 100,000-vector build is one build per s
 - The penalty grows with the number of vectors scanned per query because the gather reads more scattered rows. No
   measurement beyond 100,000 vectors was made; the effect at 1,000,000 is expected to be larger but is not measured.
 - Persistence: the setting is saved in the file's parameters; files written before it existed load with the copy on.
+
+## 12. HNSW vs brute force and vs IVF (Day 10)
+
+Setup as in section 6: D = 128, Euclidean, K = 10, 200 queries, one query per call, seed 0, same machine (Python 3.14.6,
+NumPy 2.5.5, 8 CPUs), latency = median of repeated passes (7 for N <= 10,000, 5 for 100,000), speedup against brute force
+measured in the same sweep. Grids: N = 1,000 and 10,000: M in {8, 16, 32} x `ef_construction` in {50, 100, 200} x
+`ef_search` in {10, 20, 50, 100, 200, 400}; N = 100,000: M in {16, 32}, `ef_construction` = 100, same `ef_search` values
+(a full grid would take hours: one 100,000-vector build is 2.5-8 minutes). Heuristic neighbour rule, defaults otherwise.
+Raw rows: `bench/results/hnsw_<kind>_<N>.json/.csv` (360 HNSW rows plus the brute-force rows). Tables:
+`bench/results/summary_hnsw.md`; plots: `bench/results/plots/hnsw_*.png`. Reproduce with `sh bench/run_day10_sweeps.sh &&
+python -m bench.plot_hnsw`. Every number below is from those files.
+
+### 12.1 Best speedup at recall >= 0.95 (best HNSW setting in the grid, against the best IVF setting from section 6.1)
+
+| Data | N | brute force ms/query | HNSW speedup | setting (M, ef_construction, ef_search) | recall | HNSW build | IVF speedup | IVF build |
+|---|---|---|---|---|---|---|---|---|
+| clustered | 1,000 | 0.054 | 0.37x | 32, 100, 10 | 1.000 | 1.4 s | 1.74x | 0.00 s |
+| clustered | 10,000 | 0.283 | 1.51x | 32, 50, 10 | 0.960 | 14.3 s | 7.19x | 0.03 s |
+| clustered | 100,000 | 3.333 | 6.65x | 32, 100, 20 | 0.963 | 225.5 s | 40.18x | 0.94 s |
+| overlapping | 1,000 | 0.054 | 0.35x | 32, 50, 10 | 1.000 | 1.3 s | 1.56x | 0.00 s |
+| overlapping | 10,000 | 0.286 | 1.46x | 32, 50, 10 | 0.975 | 15.6 s | 7.36x | 0.04 s |
+| overlapping | 100,000 | 3.150 | 3.51x | 32, 100, 50 | 0.984 | 240.1 s | 37.19x | 0.79 s |
+| gaussian | 1,000 | 0.052 | 0.14x | 32, 50, 20 | 0.970 | 1.7 s | 0.72x | 0.01 s |
+| gaussian | 10,000 | 0.288 | 0.15x | 32, 200, 100 | 0.975 | 40.9 s | 1.05x | 0.07 s |
+| gaussian | 100,000 | 3.179 | none reached 0.95 | best recall 0.945 (32, 100, 400) at 0.33x | 0.945 | 467.5 s | 0.99x | 0.83 s |
+
+Index memory at 100,000 vectors (vectors take 48.8 MB): HNSW 20.7 MB (M = 16, 42%) and 38.8 MB (M = 32, 80%) as packed
+arrays; IVF 50.0 MB with the list-ordered copy (103%) or 1.4 MB without it (3%, section 8.6). Latency of brute force is the
+same machine and protocol as section 6; IVF numbers are the Day 6 sweeps.
+
+### 12.2 What the results show
+
+- **In this implementation HNSW is slower than IVF at every size and data kind tested, and slower than brute force below
+  10,000 vectors.** Speedups at recall >= 0.95 are 0.35-0.37x at N = 1,000 (no row of the 54 per dataset beat brute
+  force), about 1.5x at 10,000 (11-15 of 54 rows faster than brute force on clustered/overlapping data), and 3.5-6.7x at
+  100,000, against IVF's 37-40x at 100,000. The 100,000-vector builds took 152-468 s against under 1.3 s for IVF.
+- **Why (hypothesis, not profiled):** each query is a Python loop that makes one NumPy distance call per expanded node,
+  so even `ef_search` = 10 costs 0.15-0.50 ms across all sweeps while IVF scans a few contiguous lists with a few
+  matrix multiplications. HNSW's advantage, far fewer distance computations, would need a larger N, or compiled code, to
+  outweigh that fixed cost. This is a statement about this implementation, not about the algorithm. The search path was not profiled on Day 10.
+- **`ef_search` is the dial, `M` the capacity.** Recall never decreased as `ef_search` grew, in all 60 (dataset, N, M, `ef_construction`) groups (`hnsw_recall_vs_ef_*.png`).
+  At 100,000 clustered vectors M = 16 needs `ef_search` = 50 for recall 0.969 (1.32 ms, 2.5x), M = 32 reaches 0.963 at
+  `ef_search` = 20 (0.50 ms, 6.7x); the larger M gave the best result at every size, and M = 32 is the largest tried.
+- **`ef_construction` barely mattered in the tested range, and costs build time.** At N = 10,000, M = 16, `ef_search` = 10,
+  recall for `ef_construction` 50 / 100 / 200 was 0.955 / 0.984 / 0.971 (overlapping), 0.970 / 0.994 / 0.994 (clustered) and
+  0.37 for all three (Gaussian); build time rose from 9.4 to 25.7 s (overlapping) over the same range. Single builds, so
+  differences of a few hundredths are within what one extra build might change.
+- **Structureless data defeats the graph.** On Gaussian data at 100,000 vectors recall reached only 0.945 even at
+  `ef_search` = 400 with M = 32, at 9.6 ms per query (3x slower than brute force); at M = 16 the best was 0.812.
+  IVF also gains nothing here, but it degrades to brute force (0.99x) instead of getting slower than it.
+- **Index size** grows linearly with M (about 0.2 MB per 1,000 vectors at M = 16, 0.4 MB at M = 32, from the table
+  of build sizes in `summary_hnsw.md`).
+- **Grid-edge caveat.** On clustered and overlapping data at N = 1,000 and 10,000 the best setting is `ef_search` = 10, the
+  smallest tried, with M = 32, the largest tried, so smaller `ef_search` and larger M might do better; neither was run. At 100,000 only
+  `ef_construction` = 100 was run.
+- **Timing noise.** 37 of 360 HNSW rows (10%) have a spread above 50% between their fastest and slowest pass; the median
+  spread is 11%. Each setting was built and timed once; treat speedup differences below roughly 30% as noise (section 6.4).
+
+### 12.3 Tests (`tests/test_hnsw_integration.py`, 15 tests)
+
+Round trip for three metrics (identical graph, entry point, results, memory), every parameter surviving save/load, string ids
+and a one-vector index, the array layout, rejection of inconsistent arrays, no pickled objects in the file, the CLI
+(`build --index hnsw`, `info`, `search --ef-search`, defaults, and that the override reaches the loaded index) and the
+benchmark harness (row layout, one build per `ef_search` sweep, parameter-name check, `bench.run` options reaching the index).
+Ten deliberate breakages in a scratch copy: eight were caught at once; two survived (the CLI `--ef-search` override and the
+`bench.run --M` option were never checked for taking effect), tests were added, and all ten are now caught.
 

@@ -100,6 +100,16 @@ Datasets are synthetic and seeded (`--kind clustered|overlapping|gaussian`, `--s
 reproducible; latency varies slightly per run (each measurement is the median of repeated passes).
 Results and analysis: `bench/results/summary.md`, `bench/results/plots/`, and `DESIGN.md` section 6.
 
+HNSW sweeps (M, ef_construction, ef_search) are separate; the 100,000-vector builds take minutes each:
+
+```bash
+sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # writes bench/results/summary_hnsw.md and plots/hnsw_*.png
+```
+
+Measured on this machine (synthetic data, D=128, recall@10 >= 0.95): IVF is up to 40x faster than brute force at 100,000
+vectors; this pure-Python HNSW is up to 6.7x faster there and slower than brute force below 10,000 vectors. See `DESIGN.md`
+section 12 for the full comparison and its caveats.
+
 ## Application: semantic search over 20 Newsgroups
 
 `app/` is a demo built on the engine: it embeds ~17.8k newsgroup posts with

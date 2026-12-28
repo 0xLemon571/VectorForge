@@ -19,7 +19,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from bench.datasets import KINDS  # noqa: E402
-from bench.plot import (BLUE, INK, ORANGE, RECALL_FLOORS, _plain, _ramp, _select, _sizes, _style,  # noqa: E402
+from bench.plot import (AQUA, BLUE, INK, ORANGE, RECALL_FLOORS, _plain, _ramp, _select, _sizes, _style,  # noqa: E402
                         best_speedup)
 
 MAIN_EF_CONSTRUCTION = 100          # the value present in every grid, used for the main curves
@@ -115,19 +115,24 @@ def plot_costs(rows, out):
 
 
 def plot_ef_construction(rows, out):
-    """recall at ef_search=50 and build time against ef_construction (M=16), per dataset size, overlapping data."""
-    sub = _select(rows, dataset="overlapping", algo="hnsw", M=16, ef_search=50)
-    sizes = [n for n in sorted({r["n"] for r in sub}) if len({r["ef_construction"] for r in sub if r["n"] == n}) > 1]
-    if not sizes:
+    """recall at ef_search=10 and build time against ef_construction (N=10,000, M=16), one line per dataset kind.
+
+    ef_search=10 is used because at larger ef_search every build is already saturated near recall 1.0 and the
+    plot would be flat.
+    """
+    colours = {"clustered": BLUE, "overlapping": ORANGE, "gaussian": AQUA}
+    sub = _select(rows, algo="hnsw", n=10_000, M=16)
+    if not sub:
         return False
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(8.4, 3.6))
-    for color, n in zip(_ramp(len(sizes)), sizes):
-        pts = sorted(_select(sub, n=n), key=lambda r: r["ef_construction"])
-        a1.plot([r["ef_construction"] for r in pts], [r["recall"] for r in pts], "-o", color=color, lw=1.6, ms=4,
-                label=f"N = {n:,}")
-        a2.plot([r["ef_construction"] for r in pts], [r["build_s"] for r in pts], "-o", color=color, lw=1.6, ms=4,
-                label=f"N = {n:,}")
-    a1.set_ylabel("recall@10 at ef_search = 50")
+    for kind in [k for k in KINDS if any(r["dataset"] == k for r in sub)]:
+        recall = sorted(_select(sub, dataset=kind, ef_search=10), key=lambda r: r["ef_construction"])
+        builds = sorted({r["ef_construction"]: r["build_s"] for r in _select(sub, dataset=kind)}.items())
+        a1.plot([r["ef_construction"] for r in recall], [r["recall"] for r in recall], "-o", color=colours[kind],
+                lw=1.6, ms=4, label=kind)
+        a2.plot([e for e, _ in builds], [b for _, b in builds], "-o", color=colours[kind], lw=1.6, ms=4, label=kind)
+    a1.set_ylabel("recall@10 at ef_search = 10")
+    a1.set_ylim(0, 1.03)
     a2.set_ylabel("build time (s, log)")
     a2.set_yscale("log")
     _plain(a2, "y")
@@ -136,7 +141,7 @@ def plot_ef_construction(rows, out):
         ax.set_xlabel("ef_construction (log2)")
         _style(ax)
     a1.legend(fontsize=7, frameon=False, loc="lower right")
-    fig.suptitle("HNSW: effect of ef_construction, overlapping data, M = 16", x=0.01, ha="left", fontsize=10, color=INK)
+    fig.suptitle("HNSW: effect of ef_construction, N = 10,000, M = 16, D = 128", x=0.01, ha="left", fontsize=10, color=INK)
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
