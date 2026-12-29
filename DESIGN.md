@@ -34,6 +34,7 @@ vectorforge/        library package
   topk.py           smallest_k(): top-K selection (used by every index)
   store.py          VectorStore (used by indexes, persistence, CLI)
   persistence.py    save_index / load_index (depends on store, index/*)
+  quantization.py   ProductQuantizer: train, encode, decode, ADC tables (depends on index/kmeans, metrics; no index uses it yet; section 13)
   cli.py, __main__.py   command line (depends on everything above)
   index/
     base.py         Index interface (depends on metrics, store)
@@ -296,7 +297,7 @@ Memory (bytes):
   vectors (section 12) against about 1 s for IVF, and HNSW is slower than IVF at every size tested. With
   `heuristic=False` the graph can leave nodes unreachable (section 11). The random generator is not saved, so an
   index loaded from disk would draw different levels for any vectors added later (no insertion after build exists yet).
-- **Only IVF-Flat and HNSW are benchmarked.** PQ comparisons and a combined memory-versus-accuracy plot come with PQ
+- **Only IVF-Flat and HNSW are benchmarked as indexes.** The product quantizer is measured alone (section 13); there is no PQ index yet, so a combined memory-versus-accuracy comparison of all indexes waits for IVF-PQ
   (IVF-Flat's index is about as large as the vectors, 102-109%, whatever the setting; HNSW's is 20-80% depending on M).
 
 ## 6. Experimental results: IVF-Flat vs brute force
@@ -524,7 +525,8 @@ the index code.
 
 Benchmark scope against the required minimum: sizes 1,000 / 10,000 / 100,000 and D = 128 are covered for IVF-Flat on
 synthetic data (section 6), and D = 384 on real embeddings at 17,325 vectors (section 7). The 1,000,000-vector
-benchmark, multithreading, dynamic insert/delete, metadata filtering and quantisation are not implemented. HNSW is a
+benchmark, multithreading, dynamic insert/delete and metadata filtering are not implemented. Product quantization exists as a
+quantizer only (section 13), not yet as a searchable index. HNSW is a
 second ANN algorithm (`index/hnsw.py`), saved, exposed in the CLI and benchmarked against brute force (section 12).
 
 ## 10. Reproducing the results
@@ -533,6 +535,7 @@ second ANN algorithm (`index/hnsw.py`), saved, exposed in the CLI and benchmarke
 .venv/bin/python -m pytest                          # tests
 sh bench/run_day3_sweeps.sh && .venv/bin/python -m bench.plot     # section 6 (about 2.5 minutes on the machine above)
 sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # section 12 (about 45 minutes: the 100,000-vector builds take 2.5-8 minutes each)
+.venv/bin/python -m bench.pq_quantizer              # section 13 (about 7 minutes)
 .venv/bin/python -m bench.optimise --compare        # section 8.3 (needs both --label before and after runs on disk)
 .venv/bin/python -m app.ingest && .venv/bin/python -m app evaluate --text-queries   # section 7 (downloads the dataset and model)
 ```
@@ -701,3 +704,98 @@ benchmark harness (row layout, one build per `ef_search` sweep, parameter-name c
 Ten deliberate breakages in a scratch copy: eight were caught at once; two survived (the CLI `--ef-search` override and the
 `bench.run --M` option were never checked for taking effect), tests were added, and all ten are now caught.
 
+
+## 13. Product quantization (Day 11): the quantizer on its own
+
+`vectorforge/quantization.py` holds `ProductQuantizer`, the building block for compressed indexes. There is no PQ *index*
+yet (IVF-PQ, with saving, is the next step), so this section measures the quantizer alone: how much it compresses, how
+much accuracy it keeps, and what an exhaustive scan over the codes costs.
+
+### 13.1 How it works
+
+A D-dimensional float32 vector takes 4D bytes. PQ cuts it into M contiguous sub-vectors of D/M dimensions and replaces each
+by the number of its nearest centroid in a codebook of 2^nbits entries (256 for nbits = 8) trained for that subspace. A
+vector becomes M `uint8` numbers: with D = 128 and M = 16, 512 bytes become 16 (32x).
+
+- **Train** (`train`): one `kmeans` run (the same from-scratch k-means IVF uses, k-means++ start) per subspace, on at most
+  `max_train_points` = 50,000 sampled vectors; the subspace gets seed `seed + m` so the runs are independent. Result:
+  `codebooks` of shape (M, 256, D/M). Needs at least 2^nbits training vectors.
+- **Encode / decode** (`encode`, `decode`): encode runs `kmeans.assign` once per subspace, in blocks of 65,536 vectors;
+  decode gathers the chosen centroids and concatenates them (the "reconstruction").
+- **Asymmetric distance computation, ADC** (`distance_table`, `distances`): the query stays exact. For one query, a table
+  of shape (M, 256) holds each centroid's contribution to the distance; the distance to a stored code is then M lookups and
+  a sum, with no D-dimensional arithmetic per stored vector. Euclidean: sum of squared sub-distances, then square root
+  (valid because subspaces are orthogonal). Dot: minus the sum of sub-inner-products. Cosine: vectors are L2-normalised
+  first (as IVF does for clustering) and the distance is 1 - q.x_hat / |x_hat|, where |x_hat|^2 is the sum of the chosen
+  centroids' squared norms, taken from a small table, so nothing extra is stored per vector. ADC equals the exact
+  distance between the query and the *reconstruction* of the stored vector (tested for all three metrics), so the only
+  error is the quantization of stored vectors, never of the query.
+- **Size**: codes cost n x M bytes; the codebooks cost 256 x D x 4 bytes = 128 KiB at D = 128, whatever n and M are.
+  Compression is 4D/M per vector, codebooks not counted.
+
+### 13.2 Measurements (`python -m bench.pq_quantizer`, results in `bench/results/pq_quantizer.json` / `.csv`)
+
+D = 128, Euclidean, K = 10, nbits = 8, 200 queries, seed 0, one run per cell. The quantizer is trained on the same base
+vectors that are then encoded (as when building an index). "rel. error" is mean ||x - x_hat||^2 divided by mean
+||x - mean||^2, so 1.0 means no better than storing the mean vector. "Re-ranked": take the 100 best codes by ADC and sort
+them by exact distance (this needs the original vectors, so it does not save memory; it shows what is lost in ranking).
+Scan times are the median of 5 passes of single queries (the protocol of section 2.7); the ADC time includes building the
+query's table. Shown for N = 100,000 (vectors: 48.8 MiB; codes 1.5 MiB at M = 16, 3.1 MiB at M = 32); the N = 10,000
+rows are in the CSV and agree in shape.
+
+| data | M | compression | rel. error | Recall@10 (ADC) | Recall@10 (ADC top-100, re-ranked) | ADC scan ms | exact scan ms | train s |
+|---|---|---|---|---|---|---|---|---|
+| clustered | 4 | 128x | 0.098 | 0.015 | 0.170 | 0.62 | 3.06 | 2.5 |
+| clustered | 8 | 64x | 0.096 | 0.029 | 0.229 | 1.25 | 3.12 | 4.8 |
+| clustered | 16 | 32x | 0.089 | 0.045 | 0.308 | 2.43 | 3.10 | 7.8 |
+| clustered | 32 | 16x | 0.055 | 0.195 | 0.691 | 5.00 | 3.09 | 15.3 |
+| clustered | 64 | 8x | 0.006 | 0.677 | 1.000 | 12.22 | 3.07 | 30.0 |
+| overlapping | 4 | 128x | 0.488 | 0.019 | 0.165 | 0.63 | 2.97 | 2.5 |
+| overlapping | 8 | 64x | 0.446 | 0.048 | 0.303 | 1.22 | 2.96 | 4.5 |
+| overlapping | 16 | 32x | 0.292 | 0.189 | 0.664 | 2.44 | 2.95 | 7.8 |
+| overlapping | 32 | 16x | 0.093 | 0.467 | 0.975 | 4.97 | 3.27 | 15.1 |
+| overlapping | 64 | 8x | 0.008 | 0.826 | 1.000 | 12.84 | 3.00 | 31.7 |
+| gaussian | 4 | 128x | 0.757 | 0.011 | 0.060 | 0.62 | 3.06 | 2.7 |
+| gaussian | 8 | 64x | 0.571 | 0.042 | 0.159 | 1.27 | 3.37 | 4.7 |
+| gaussian | 16 | 32x | 0.319 | 0.136 | 0.446 | 2.48 | 3.30 | 8.0 |
+| gaussian | 32 | 16x | 0.097 | 0.429 | 0.924 | 4.99 | 3.36 | 15.1 |
+| gaussian | 64 | 8x | 0.008 | 0.812 | 1.000 | 11.86 | 3.20 | 29.4 |
+
+### 13.3 What the results show
+
+- **Accuracy rises steeply with M; compression falls with it.** At 100,000 vectors, ranking by ADC alone gives Recall@10
+  between 0.01 and 0.05 at 64-128x compression and 0.43-0.83 at 8-16x (M = 32 and 64, except clustered at M = 32: 0.195).
+  Pure ADC ranking is not a competitive search at high compression on this data.
+- **Re-ranking recovers most of it, at a memory cost.** Re-ranking the ADC top-100 gives 0.92-0.98 at M = 32 on overlapping
+  and gaussian data and 1.000 at M = 64 on every kind, but it needs the original vectors, which is what PQ was meant to avoid.
+  The usual route to keep both is IVF to narrow the candidates (Day 12), not measured yet.
+- **The relative error understates how hard the data is for `clustered`.** Most of its variance is the distance between
+  cluster centres, which even 4 subspaces capture (rel. error 0.098 at M = 4), yet Recall@10 is only 0.015: the neighbours
+  of a query are all in one cluster, where the within-cluster detail is what the ranking depends on, and that detail is
+  what quantization removes. Reconstruction error alone does not predict search quality.
+- **Gaussian data is the hardest, as for the other indexes**: the highest reconstruction error for M <= 32 (equal to overlapping at M = 64) and the lowest re-ranked recall at M = 4 and 8.
+- **In this NumPy implementation, an ADC scan is slower than the exact brute-force scan once M >= 32 at 100,000 vectors**
+  (5.0-12.8 ms against 3.1-3.4 ms); at M = 16 it is slightly faster (2.4-2.5 ms against 3.0-3.3 ms) and at M = 4-8 clearly
+  faster (0.6-1.3 ms). The exact scan is one BLAS matrix multiply; the ADC scan does M separate gathers over the 100,000 codes. This explanation is untested (the scan was not
+  profiled). So here PQ is a memory technique, not a speed technique; that is a statement about this implementation, not
+  about PQ in compiled code with SIMD lookup tables.
+- **Training is the main cost**: 2.5 s at M = 4 to about 30 s at M = 64 (100,000 vectors, 50,000 used), roughly linear in M
+  because there is one k-means run per subspace.
+
+Caveats: one run per cell (timings carry the 5-12% noise of section 6.4; recall is deterministic for the seed); synthetic data
+only, Euclidean only, nbits = 8 only; the quantizer is evaluated on the vectors it was trained on, which flatters M = 64
+(2-dimensional subspaces with 256 centroids each nearly memorise the data: rel. error 0.006-0.008); the re-ranking step is
+not timed; no real-embedding measurement yet.
+
+### 13.4 Tests (`tests/test_quantization.py`, 21 tests)
+
+Parameter validation (M must divide D, nbits 1-8, unknown metric, too few training vectors, untrained use, shapes); codebook
+shape and determinism; each subspace trained on its own columns only; `encode` equals a naive nearest-centroid search per
+subspace (also across block sizes) and goes through `kmeans.assign`; `decode` gathers the chosen centroids; reconstruction error
+falls with more subspaces and centroids; a quantizer with one centroid per training vector reproduces it exactly; the training
+sample cap is honoured; ADC equals the exact distance to the reconstruction for euclidean, cosine and dot; the table
+layout; single-vector queries; cosine independent of vector length; ADC ranking finds most true neighbours and more
+subspaces give higher recall. Twelve deliberate breakages in a scratch copy (wrong sub-vector slice, same seed in every
+subspace, dropped cross term, missing square root, flipped dot sign, missing cosine norm, missing normalisation, wrong decode
+gather, wrong centroid norms, encoding only the first block, ignored sample cap, summing only one subspace): ten were caught at
+once; two survived (the sample cap and the per-subspace seed were never checked), tests were added, and all twelve are now caught.

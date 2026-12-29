@@ -11,6 +11,7 @@ python3 -m venv .venv
 .venv/bin/python -m bench.overhead                        # per-query IVF profile
 .venv/bin/python -m bench.list_copy                       # IVF with / without the list-ordered vector copy: memory and latency
 .venv/bin/python -m bench.run --algo hnsw --help                  # HNSW sweep options
+.venv/bin/python -m bench.pq_quantizer                     # product quantizer: error, compression, ADC recall and scan time (about 7 min)
 sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # HNSW sweeps (long: the 100k builds take minutes) and plots
 .venv/bin/python -m bench.hnsw_baseline                   # HNSW recall vs ef_search and graph reachability (diagnostic)
 .venv/bin/python -m bench.optimise --label after          # before/after timings (see --help); --compare prints the table

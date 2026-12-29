@@ -17,6 +17,7 @@ indexes so that trade-off can be measured.
 - `FlatIndex`: exact brute-force search (baseline)
 - `IVFIndex`: inverted-file ANN index with its own k-means clustering (by default keeps a list-ordered copy of the vectors for fast scans, so it uses about as much memory as the vectors themselves; `list_copy=False` / `--no-list-copy` turns that off: about 3% of the memory, single queries about 2x slower at 100,000 vectors)
 - `HNSWIndex`: hierarchical navigable small-world graph with the paper's neighbour-selection heuristic
+- `ProductQuantizer`: product quantization from scratch (codebooks via the same k-means, encode/decode, asymmetric distance tables for all three metrics); 8-128x compression at D=128. It is a building block: there is no searchable PQ index yet, and exhaustive scans over the codes are slower than the exact scan at M >= 32 (`DESIGN.md` section 13)
 - Configurable top-K; save/load to a single `.npz` file (all three indexes)
 - CLI: `build`, `search`, `info`
 
@@ -142,7 +143,7 @@ force for the index search; `nprobe=8` gives 92% at 12.3x. Results, plot and cav
 ## Project layout
 
 ```
-vectorforge/   the engine: store, metrics, top-K, k-means, FlatIndex, IVFIndex, persistence, CLI (NumPy only)
+vectorforge/   the engine: store, metrics, top-K, k-means, FlatIndex, IVFIndex, HNSWIndex, product quantizer, persistence, CLI (NumPy only)
 bench/         benchmark harness, sweep script, plots and stored results
 app/           semantic-search demo on 20 Newsgroups (uses sentence-transformers)
 tests/         pytest suites
