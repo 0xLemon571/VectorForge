@@ -17,11 +17,12 @@ indexes so that trade-off can be measured.
 - `FlatIndex`: exact brute-force search (baseline)
 - `IVFIndex`: inverted-file ANN index with its own k-means clustering (by default keeps a list-ordered copy of the vectors for fast scans, so it uses about as much memory as the vectors themselves; `list_copy=False` / `--no-list-copy` turns that off: about 3% of the memory, single queries about 2x slower at 100,000 vectors)
 - `HNSWIndex`: hierarchical navigable small-world graph with the paper's neighbour-selection heuristic
-- `ProductQuantizer`: product quantization from scratch (codebooks via the same k-means, encode/decode, asymmetric distance tables for all three metrics); 8-128x compression at D=128. It is a building block: there is no searchable PQ index yet, and exhaustive scans over the codes are slower than the exact scan at M >= 32 (`DESIGN.md` section 13)
-- Configurable top-K; save/load to a single `.npz` file (all three indexes)
+- `ProductQuantizer`: product quantization from scratch (codebooks via the same k-means, encode/decode, asymmetric distance tables for all three metrics); 8-128x compression at D=128 (`DESIGN.md` section 13)
+- `IVFPQIndex`: inverted file over product-quantized residuals, with optional exact re-ranking; the index is 4-8% of the vector memory at 100,000 vectors, but without re-ranking recall stays at or below 0.60 (`DESIGN.md` section 14)
+- Configurable top-K; save/load to a single `.npz` file (all four indexes)
 - CLI: `build`, `search`, `info`
 
-Scope: two ANN algorithms, IVF-Flat and HNSW. Indexes are built once from a complete store; there is no insert or delete after
+Scope: three ANN indexes, IVF-Flat, HNSW and IVF-PQ. Indexes are built once from a complete store; there is no insert or delete after
 build. Known limits and their measured effects are listed in `DESIGN.md` section 5.
 
 ## Demo video
@@ -70,6 +71,10 @@ CLI (vectors come from a `.npy` array of shape `(n, D)`):
 .venv/bin/python -m vectorforge search --index index.npz --id 42 -k 5 --nprobe 8
 .venv/bin/python -m vectorforge info   --index index.npz
 
+# IVF-PQ: M-byte codes per vector; --rerank re-scores that many candidates exactly (needs the full vectors)
+.venv/bin/python -m vectorforge build  --vectors data.npy --index ivfpq --nlist 256 --pq-m 16 --rerank 100 --out pq.npz
+.venv/bin/python -m vectorforge search --index pq.npz --id 42 -k 5 --nprobe 8 --rerank 100
+
 # HNSW instead of IVF
 .venv/bin/python -m vectorforge build  --vectors data.npy --index hnsw --M 16 --ef-construction 100 --out hnsw.npz
 .venv/bin/python -m vectorforge search --index hnsw.npz --id 42 -k 5 --ef-search 100
@@ -80,6 +85,8 @@ CLI (vectors come from a `.npy` array of shape `(n, D)`):
 HNSW parameters: `M` (links per node, 2M on the bottom layer; more = better recall, more memory, slower build),
 `ef_construction` (candidates examined while building; more = better graph, slower build) and `ef_search` (candidates
 examined per query; the recall/speed dial, like `nprobe`). Building HNSW is slow (pure Python): see `DESIGN.md` section 12.
+
+IVF-PQ parameters: `nlist`, `nprobe` as for IVF; `M` (bytes per vector, must divide the dimension; CLI `--pq-m`), `nbits` (bits per code, default 8) and `rerank` (candidates re-scored with exact distances, 0 = none; the recall dial that costs memory).
 
 IVF parameters: `nlist` (number of clusters; more = faster scans, slower build),
 `nprobe` (clusters scanned per query; more = higher recall, slower search) and `list_copy`
@@ -110,6 +117,15 @@ sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # writes b
 Measured on this machine (synthetic data, D=128, recall@10 >= 0.95): IVF is up to 40x faster than brute force at 100,000
 vectors; this pure-Python HNSW is up to 6.7x faster there and slower than brute force below 10,000 vectors. See `DESIGN.md`
 section 12 for the full comparison and its caveats.
+
+IVF-PQ sweeps (nlist, M, nprobe, rerank), about 15 minutes:
+
+```bash
+sh bench/run_day12_sweeps.sh && .venv/bin/python -m bench.plot_ivfpq   # writes bench/results/summary_ivfpq.md and plots/ivfpq_*.png
+```
+
+At 100,000 vectors IVF-PQ is 5-6x faster than brute force at recall >= 0.95 (IVF-Flat: 37-40x) with a 3.7 MB index, but that needs
+re-ranking, which reads the full vectors; see `DESIGN.md` section 14.
 
 ## Application: semantic search over 20 Newsgroups
 
@@ -143,7 +159,7 @@ force for the index search; `nprobe=8` gives 92% at 12.3x. Results, plot and cav
 ## Project layout
 
 ```
-vectorforge/   the engine: store, metrics, top-K, k-means, FlatIndex, IVFIndex, HNSWIndex, product quantizer, persistence, CLI (NumPy only)
+vectorforge/   the engine: store, metrics, top-K, k-means, FlatIndex, IVFIndex, HNSWIndex, product quantizer, IVFPQIndex, persistence, CLI (NumPy only)
 bench/         benchmark harness, sweep script, plots and stored results
 app/           semantic-search demo on 20 Newsgroups (uses sentence-transformers)
 tests/         pytest suites

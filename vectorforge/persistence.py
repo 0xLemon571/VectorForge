@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vectorforge.index import FlatIndex, HNSWIndex, IVFIndex
+from vectorforge.index import FlatIndex, HNSWIndex, IVFIndex, IVFPQIndex
 from vectorforge.index.base import Index
 from vectorforge.store import VectorStore
 
@@ -30,6 +30,11 @@ def _hnsw_params(i: HNSWIndex) -> dict:
             "heuristic": i.heuristic, "keep_pruned": i.keep_pruned}
 
 
+def _ivfpq_params(i: IVFPQIndex) -> dict:
+    return {"nlist": i.nlist, "nprobe": i.nprobe, "M": i.M, "nbits": i.nbits, "rerank": i.rerank,
+            "max_train_points": i.max_train_points, "kmeans_iters": i.kmeans_iters, "seed": i.seed}
+
+
 def save_index(index: Index, path: str | Path) -> None:
     if index.store is None:
         raise ValueError("cannot save an index that has not been built")
@@ -39,6 +44,9 @@ def save_index(index: Index, path: str | Path) -> None:
     if isinstance(index, IVFIndex):
         meta["params"] = _ivf_params(index)
         arrays.update(centroids=index.centroids, order=index.order, offsets=index.offsets)
+    elif isinstance(index, IVFPQIndex):
+        meta["params"] = _ivfpq_params(index)
+        arrays.update(index.to_arrays())
     elif isinstance(index, HNSWIndex):
         meta["params"] = _hnsw_params(index)
         meta["entry"], meta["max_level"] = index.entry, index.max_level
@@ -68,6 +76,9 @@ def load_index(path: str | Path) -> Index:
             index.centroids, index.order, index.offsets = z["centroids"], z["order"], z["offsets"]
             index.prepare_layout()  # the list-ordered vector copy is derived, so it is not stored
             return index
+        if meta["type"] == "IVFPQIndex":
+            return IVFPQIndex(meta["metric"], **meta["params"]).restore(
+                store, z["centroids"], z["order"], z["offsets"], z["codes"], z["codebooks"])
         if meta["type"] == "HNSWIndex":
             return HNSWIndex(meta["metric"], **meta["params"]).restore(
                 store, z["levels"], z["link_counts"], z["link_data"], meta["entry"], meta["max_level"])

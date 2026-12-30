@@ -76,7 +76,7 @@ def sweep(kind: str, n: int, dim: int, algo: str, metric: str, k: int,
         for search_params in _grid(search_grid):
             # Probing more lists than exist is the same as probing all of them: skip the
             # duplicate of the nprobe == nlist row.
-            if algo == "ivf" and search_params["nprobe"] > build_params["nlist"]:
+            if algo in ("ivf", "ivfpq") and search_params["nprobe"] > build_params["nlist"]:
                 continue
             for name, value in search_params.items():
                 setattr(index, name, value)
@@ -109,7 +109,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--algo", choices=sorted(ALGORITHMS), default="ivf")
     p.add_argument("--nlist", type=int, nargs="+", default=[32])
     p.add_argument("--nprobe", type=int, nargs="+", default=[1, 2, 4, 8])
-    p.add_argument("--M", type=int, nargs="+", default=[16], help="HNSW: links per node")
+    p.add_argument("--M", type=int, nargs="+", default=[16], help="HNSW: links per node; IVF-PQ: bytes per code (subspaces)")
+    p.add_argument("--rerank", type=int, nargs="+", default=[0, 100], help="IVF-PQ: candidates re-scored exactly (0 = none)")
     p.add_argument("--ef-construction", type=int, nargs="+", default=[100], help="HNSW: build candidate-list size")
     p.add_argument("--ef-search", type=int, nargs="+", default=[10, 20, 50, 100, 200], help="HNSW: query candidate-list size")
     p.add_argument("--seed", type=int, default=0)
@@ -117,8 +118,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True, help="output path without extension")
     a = p.parse_args(argv)
 
-    build_grid = {"ivf": {"nlist": a.nlist}, "hnsw": {"M": a.M, "ef_construction": a.ef_construction}}.get(a.algo, {})
-    search_grid = {"ivf": {"nprobe": a.nprobe}, "hnsw": {"ef_search": a.ef_search}}.get(a.algo, {})
+    build_grid = {"ivf": {"nlist": a.nlist}, "ivfpq": {"nlist": a.nlist, "M": a.M}, "hnsw": {"M": a.M, "ef_construction": a.ef_construction}}.get(a.algo, {})
+    search_grid = {"ivf": {"nprobe": a.nprobe}, "ivfpq": {"nprobe": a.nprobe, "rerank": a.rerank}, "hnsw": {"ef_search": a.ef_search}}.get(a.algo, {})
     rows: list[dict] = []
     for n in a.sizes:
         print(f"[{a.kind} n={n} dim={a.dim}] {a.algo} ...", flush=True)

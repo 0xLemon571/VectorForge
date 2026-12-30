@@ -34,7 +34,7 @@ vectorforge/        library package
   topk.py           smallest_k(): top-K selection (used by every index)
   store.py          VectorStore (used by indexes, persistence, CLI)
   persistence.py    save_index / load_index (depends on store, index/*)
-  quantization.py   ProductQuantizer: train, encode, decode, ADC tables (depends on index/kmeans, metrics; no index uses it yet; section 13)
+  quantization.py   ProductQuantizer: train, encode, decode, ADC tables (depends on index/kmeans, metrics; used by index/ivfpq.py; section 13)
   cli.py, __main__.py   command line (depends on everything above)
   index/
     base.py         Index interface (depends on metrics, store)
@@ -297,7 +297,7 @@ Memory (bytes):
   vectors (section 12) against about 1 s for IVF, and HNSW is slower than IVF at every size tested. With
   `heuristic=False` the graph can leave nodes unreachable (section 11). The random generator is not saved, so an
   index loaded from disk would draw different levels for any vectors added later (no insertion after build exists yet).
-- **Only IVF-Flat and HNSW are benchmarked as indexes.** The product quantizer is measured alone (section 13); there is no PQ index yet, so a combined memory-versus-accuracy comparison of all indexes waits for IVF-PQ
+- **IVF-PQ** (section 14): without re-ranking its recall stays at or below 0.60 at 100,000 vectors; with re-ranking it needs the full vectors in memory, so its memory saving is real only for the approximate mode. It is slower than IVF-Flat at every size tested. Re-ranking values above 100 and `nbits` other than 8 were not benchmarked. The combined memory-versus-accuracy plots are `plots/ivfpq_memory_vs_recall_<N>.png`
   (IVF-Flat's index is about as large as the vectors, 102-109%, whatever the setting; HNSW's is 20-80% depending on M).
 
 ## 6. Experimental results: IVF-Flat vs brute force
@@ -510,10 +510,10 @@ checks it (`pytest` runs all of them: 93 tests at the time of writing).
 | FR1 store vectors, unique ids, configurable dimension | `store.py` (`VectorStore(dim)`, int or str ids, duplicate ids rejected) | `test_core.py` (store add/get/growth/validation) | - |
 | FR2 cosine, Euclidean, dot from scratch | `metrics.py` | `test_core.py` (each metric against a naive reference; zero-vector and self-distance cases) | section 2.1; metric comparison in 6.5 |
 | FR3 brute-force search | `index/flat.py` | `test_core.py` (equals a full sort, 3 metrics) | exact baseline for every recall figure |
-| FR4 at least one ANN algorithm from scratch | `index/ivf.py` with `index/kmeans.py` (own k-means++ and Lloyd); `index/hnsw.py` | `test_ivf.py`, `test_optimisations.py`, `test_hnsw.py` | section 6 (IVF, synthetic), section 7 (IVF, real embeddings), section 12 (HNSW) |
+| FR4 at least one ANN algorithm from scratch | `index/ivf.py` with `index/kmeans.py` (own k-means++ and Lloyd); `index/hnsw.py`; `index/ivfpq.py` (IVF with product-quantized lists) | `test_ivf.py`, `test_optimisations.py`, `test_hnsw.py`, `test_ivfpq.py` | section 6 (IVF, synthetic), section 7 (IVF, real embeddings), section 12 (HNSW), section 14 (IVF-PQ) |
 | FR5 configurable top-K | `k` argument on every `search`; `-k` on the CLI; `topk.py` | `test_core.py`, `test_ivf.py`, `test_cli.py` | - |
 | FR6 bulk insert and index build | `VectorStore.add_batch`, `Index.build(store)`, `build` CLI command | `test_core.py`, `test_cli.py` | build times in section 6 and 8 |
-| FR7 save and load | `persistence.py` (`.npz`, no pickle, atomic write) for Flat, IVF and HNSW | `test_persistence.py`, `test_hnsw_integration.py` (identical graph and results after a round trip; layout rebuilt on load in `test_optimisations.py`) | - |
+| FR7 save and load | `persistence.py` (`.npz`, no pickle, atomic write) for Flat, IVF, HNSW and IVF-PQ | `test_persistence.py`, `test_hnsw_integration.py`, `test_ivfpq.py` (identical graph and results after a round trip; layout rebuilt on load in `test_optimisations.py`) | - |
 | FR8 CLI / API / library | `python -m vectorforge {build,search,info}`; the Python API in the README; `python -m app` | `test_cli.py`, `test_hnsw_integration.py`, `test_app_search.py` | README usage examples were run as written |
 | FR9 benchmark ANN against brute force | `bench/` | `test_bench.py`, `test_plot.py`, `test_hnsw_integration.py` | sections 6 and 12: 1k / 10k / 100k vectors, D = 128, recall@10, latency, build time, memory, speedup, nlist/nprobe and M/ef_construction/ef_search sweeps, plots |
 | FR10 practical application | `app/` semantic search over 20 Newsgroups | `test_app.py`, `test_app_search.py` (fake embedder, no torch needed) | section 7 (held-out recall and latency on real embeddings) |
@@ -525,8 +525,8 @@ the index code.
 
 Benchmark scope against the required minimum: sizes 1,000 / 10,000 / 100,000 and D = 128 are covered for IVF-Flat on
 synthetic data (section 6), and D = 384 on real embeddings at 17,325 vectors (section 7). The 1,000,000-vector
-benchmark, multithreading, dynamic insert/delete and metadata filtering are not implemented. Product quantization exists as a
-quantizer only (section 13), not yet as a searchable index. HNSW is a
+benchmark, multithreading, dynamic insert/delete and metadata filtering are not implemented. Product quantization is a
+quantizer (section 13) and a searchable, saved IVF-PQ index (section 14). HNSW is a
 second ANN algorithm (`index/hnsw.py`), saved, exposed in the CLI and benchmarked against brute force (section 12).
 
 ## 10. Reproducing the results
@@ -536,6 +536,7 @@ second ANN algorithm (`index/hnsw.py`), saved, exposed in the CLI and benchmarke
 sh bench/run_day3_sweeps.sh && .venv/bin/python -m bench.plot     # section 6 (about 2.5 minutes on the machine above)
 sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # section 12 (about 45 minutes: the 100,000-vector builds take 2.5-8 minutes each)
 .venv/bin/python -m bench.pq_quantizer              # section 13 (about 7 minutes)
+sh bench/run_day12_sweeps.sh && .venv/bin/python -m bench.plot_ivfpq   # section 14 (about 15 minutes)
 .venv/bin/python -m bench.optimise --compare        # section 8.3 (needs both --label before and after runs on disk)
 .venv/bin/python -m app.ingest && .venv/bin/python -m app evaluate --text-queries   # section 7 (downloads the dataset and model)
 ```
@@ -707,8 +708,7 @@ Ten deliberate breakages in a scratch copy: eight were caught at once; two survi
 
 ## 13. Product quantization (Day 11): the quantizer on its own
 
-`vectorforge/quantization.py` holds `ProductQuantizer`, the building block for compressed indexes. There is no PQ *index*
-yet (IVF-PQ, with saving, is the next step), so this section measures the quantizer alone: how much it compresses, how
+`vectorforge/quantization.py` holds `ProductQuantizer`, the building block for compressed indexes. The IVF-PQ index built on it is section 14; this section measures the quantizer alone: how much it compresses, how
 much accuracy it keeps, and what an exhaustive scan over the codes costs.
 
 ### 13.1 How it works
@@ -768,7 +768,7 @@ rows are in the CSV and agree in shape.
   Pure ADC ranking is not a competitive search at high compression on this data.
 - **Re-ranking recovers most of it, at a memory cost.** Re-ranking the ADC top-100 gives 0.92-0.98 at M = 32 on overlapping
   and gaussian data and 1.000 at M = 64 on every kind, but it needs the original vectors, which is what PQ was meant to avoid.
-  The usual route to keep both is IVF to narrow the candidates (Day 12), not measured yet.
+  The usual route to keep both is IVF to narrow the candidates, which is IVF-PQ (section 14).
 - **The relative error understates how hard the data is for `clustered`.** Most of its variance is the distance between
   cluster centres, which even 4 subspaces capture (rel. error 0.098 at M = 4), yet Recall@10 is only 0.015: the neighbours
   of a query are all in one cluster, where the within-cluster detail is what the ranking depends on, and that detail is
@@ -799,3 +799,112 @@ subspaces give higher recall. Twelve deliberate breakages in a scratch copy (wro
 subspace, dropped cross term, missing square root, flipped dot sign, missing cosine norm, missing normalisation, wrong decode
 gather, wrong centroid norms, encoding only the first block, ignored sample cap, summing only one subspace): ten were caught at
 once; two survived (the sample cap and the per-subspace seed were never checked), tests were added, and all twelve are now caught.
+
+## 14. IVF-PQ: product quantization inside an inverted file (Day 12)
+
+`vectorforge/index/ivfpq.py` (`IVFPQIndex`) combines section 2.5 (inverted lists) with section 13 (product quantizer):
+the lists store M-byte codes instead of full vectors. It is saved and loaded (`persistence.py`), available in the CLI
+(`build --index ivfpq --nlist 64 --pq-m 16 --nbits 8 --rerank 100`, `search --nprobe --rerank`) and in the benchmark harness
+(`bench.run --algo ivfpq --nlist .. --M .. --nprobe .. --rerank ..`).
+
+### 14.1 How it works
+
+- **Build**: k-means gives `nlist` coarse centroids (same code and training-sample cap as IVF-Flat). Each vector is replaced by
+  its *residual*, the vector minus the centroid of its list, and a `ProductQuantizer` is trained on the residuals and encodes
+  them. Residuals are smaller and more alike than raw vectors, so the same 256 centroids per subspace describe them better.
+  Codes are stored list by list (`order` as int32, `offsets`, `codes` (n, M) uint8), so a list is one contiguous slice.
+- **Search**: rank the centroids, take the `nprobe` best lists. The ADC table (section 13.1) now depends on the list: it is built
+  from the query's residual `q - c` for each probed list (shape (nprobe, M, 256)). All probed lists' codes are concatenated and
+  scored in one fancy-indexed gather and a sum. Then either the best k by approximate distance are returned, or, with
+  `rerank = R > k`, the best R by approximate distance are re-scored with exact distances from the full vectors in the store
+  and the best k of those are returned.
+- **Metrics**: euclidean uses the residual tables directly. Cosine normalises vectors first (as IVF-Flat does), so
+  ||q - x||^2 = 2 - 2 cos, and the reported approximate distance is the summed squared distance / 2. Dot uses q.x = q.c + q.r:
+  the table (minus q.r contributions) does not depend on the list and the term -q.c is added per list.
+- **Memory** (`memory_bytes`, store excluded): centroids, order (4 bytes per vector), offsets, codes (M bytes per vector) and
+  codebooks (128 KiB at D = 128). The full vectors stay in the store and are only read when `rerank` is set.
+- **File**: `centroids`, `order`, `offsets`, `codes`, `codebooks` arrays plus the parameters in the JSON meta; no pickle. Loading
+  checks that sizes, offsets and the order permutation are consistent (`ValueError` otherwise). `FORMAT_VERSION` stays 1.
+
+### 14.2 Measurements (`sh bench/run_day12_sweeps.sh && python -m bench.plot_ivfpq`)
+
+1,116 IVF-PQ rows plus brute force, in nine sweeps (three dataset kinds x N = 1,000 / 10,000 / 100,000, D = 128, Euclidean,
+K = 10, 8 bits per code): nlist {8,16,32} / {32,64,128} / {256,512}, M {8,16,32} / {8,16,32} / {16,32}, nprobe 1-16 / 1-32 / 1-64,
+rerank {0, 20, 100}. Same protocol as sections 2.7 and 12 (one query per call, median of repeated passes, speedup against brute
+force in the same sweep). Full tables: `bench/results/summary_ivfpq.md`; plots: `plots/ivfpq_recall_vs_latency_<kind>.png`,
+`plots/ivfpq_memory_vs_recall_<N>.png`.
+
+**Best speedup at recall >= 0.95** (best setting in each grid; `-` = no setting reached it). IVF-PQ here is the best setting
+*with* re-ranking, because no setting without re-ranking reached 0.90 (below). Index MB excludes the stored vectors (48.83 MB at
+100,000); re-ranking needs them.
+
+| data | N | IVF-PQ speedup (index MB) | IVF-Flat speedup (index MB) | HNSW speedup (index MB) |
+|---|---|---|---|---|
+| clustered | 1,000 | 0.44x (0.14) | 1.74x (0.50) | 0.37x (0.41) |
+| clustered | 10,000 | 2.34x (0.27) | 7.19x (5.03) | 1.51x (4.10) |
+| clustered | 100,000 | 6.04x (3.69) | 40.18x (50.00) | 6.65x (38.83) |
+| overlapping | 1,000 | 0.44x (0.14) | 1.56x (0.50) | 0.35x (0.41) |
+| overlapping | 10,000 | 2.05x (0.27) | 7.36x (5.03) | 1.46x (4.09) |
+| overlapping | 100,000 | 5.15x (3.69) | 37.19x (50.00) | 3.51x (38.82) |
+| gaussian | 1,000 | 0.17x (0.15) | 0.72x (0.50) | 0.14x (0.38) |
+| gaussian | 10,000 | 0.12x (0.48) | 1.05x (5.01) | 0.15x (3.88) |
+| gaussian | 100,000 | - (best recall 0.633) | 0.99x (50.00) | - (best recall 0.945) |
+
+**Highest recall reached without re-ranking** (any nlist, M, nprobe in the grid): 0.71-0.80 at N = 1,000, 0.54-0.72 at 10,000,
+0.38-0.60 at 100,000 (gaussian lowest, clustered/overlapping highest). The highest values are at M = 32, the largest M tried.
+
+**Memory at N = 100,000** (48.83 MB of vectors): index 2.2-2.3 MB at M = 16 (4.4-4.7%) and 3.7-3.8 MB at M = 32 (7.6-7.8%),
+against 50.0 MB for IVF-Flat (its list-ordered copy, section 2.5) and 20.7 / 38.8 MB for HNSW (M = 16 / 32). Build time at that size:
+9.4-10.4 s (M = 16), 17-19 s (M = 32).
+
+**What re-ranking does** (100,000 vectors, nlist 256, M 32, nprobe 8): recall at rerank 0 / 20 / 100 is 0.599 / 0.798 / 0.996
+(clustered) and 0.595 / 0.816 / 1.000 (overlapping), at 0.83-0.89 ms per query in all three cases, so re-scoring 100 candidates
+costs little time here. On gaussian data it does not help (0.147 / 0.160 / 0.162): the true neighbours are not among the 100 best
+by approximate distance. Larger `rerank` values were not tried.
+
+**Residuals**: at 100,000 overlapping vectors with M = 32, the plain quantizer scanning every code reaches Recall@10 0.467
+(section 13.2), while IVF-PQ probing at most 64 of 256 lists reaches 0.595 without re-ranking. This is consistent with residual
+encoding being more accurate, but the two differ in two ways (residuals and list structure) and I did not separate them.
+
+### 14.3 What the results show
+
+- **No setting here is both small and accurate.** Without re-ranking the index is 13-23x smaller than IVF-Flat's at 100,000
+  vectors, but recall stays at or below 0.60 (0.38 on gaussian). With re-ranking recall reaches 0.99+, but the full vectors
+  (48.83 MB) must stay in memory, so the memory in use is the vectors plus 2-4 MB, not less than IVF-Flat's 50 MB. PQ's
+  memory saving is real only if the application accepts the low approximate recall, or can fetch full vectors from slower storage
+  (not implemented or measured here).
+- **IVF-PQ is slower than IVF-Flat in this implementation**: 5-6x against 37-40x over brute force at 100,000 vectors (clustered
+  and overlapping, recall >= 0.95), and below IVF-Flat at every other size too. It is comparable to HNSW at 100,000 (6.04x vs 6.65x
+  clustered; 5.15x vs 3.51x overlapping) while building in 9-19 s instead of 152-468 s. Why it is slower than IVF-Flat is not
+  profiled; a likely factor is per-query NumPy overhead (list concatenation, building one table per probed list, the gather over
+  candidates x M), the same kind of cost as in section 12.
+- **Hard data stays hard**: on gaussian data no IVF-PQ setting reached 0.95 at 10,000 or 100,000 vectors with `rerank` <= 100, and at
+  100,000 the highest recall was 0.633. A larger `rerank` or `nprobe` might change that; not measured.
+- **Smaller N does not suit PQ**: at 1,000 vectors the best setting is slower than brute force (0.44x), and 256 centroids per
+  subspace nearly memorise 1,000 vectors, so the recall numbers there say little about PQ at scale.
+- **Monotonicity**: recall never decreased when `rerank` was raised (0 of 372 groups). It dipped by at most 0.001 (2 of 2,000
+  neighbours) when `nprobe` was raised, in 13 of 198 groups: extra lists add candidates whose approximate distances are wrong.
+- **Noise**: median pass-to-pass latency spread 6.5%; 10.6% of rows have a spread above 50%. Differences under 20-30% are not
+  meaningful (section 6.4).
+
+Caveats: one build per setting; the grids differ between algorithms (IVF-Flat's went to nlist 1024 and nprobe 128, HNSW's and
+IVF-PQ's are smaller), so "best in the grid" is not "best possible"; the best 1,000 / 10,000 settings are at grid edges (nprobe = 1,
+M = 8, rerank = 100); `nbits` = 8 only; Euclidean only for the sweeps (cosine and dot are tested for correctness, not benchmarked); synthetic
+data only; the index is trained on the vectors it encodes; re-ranking relies on the store keeping full vectors.
+
+### 14.4 Tests (`tests/test_ivfpq.py`, 27 tests; `tests/test_plot_ivfpq.py`, 4 tests)
+
+Index: validation (M must divide D, rerank >= 0, empty store, unbuilt index, k >= 1); every row in exactly one list and each
+stored code equal to the encoding of its own residual; memory equals the sum of its arrays and is far below the raw vectors;
+probing every list and re-ranking every candidate gives exactly the brute-force rows and distances for all three metrics; without
+re-ranking, the reported distance equals the metric between the query and `centroid + decoded code` (three metrics); re-ranked
+distances are true metric distances; `rerank <= k` changes nothing; recall rises with `nprobe` and with `rerank` on structureless
+data (each with the other fixed); padding with -1 / inf; batch equals one query at a time; `nprobe > nlist` is clamped; save/load
+round trip for three metrics (identical rows and distances, all parameters kept), no pickled objects, rejection of inconsistent
+arrays; CLI build/info/search, flag defaults and the `--nprobe` / `--rerank` overrides reaching the loaded index; sweep rows and
+`bench.run` options for `ivfpq`; the training-sample cap; skipping `nprobe` > `nlist` rows. Plot script: `best()`, file prefixes
+(`ivfpq_` files are not read as `ivf_`), summary numbers and column count.
+Twenty-three deliberate breakages of the index, persistence, CLI and harness in a scratch copy: twenty were caught at once;
+three survived: the training-sample cap and the sweep's skip of `nprobe` > `nlist` (tests added, now caught) and removing the
+`nprobe` clamp, which is an equivalent change because `smallest_k` already limits itself to the number of lists. The plot test
+also found a real bug in my first summary table (a missing-value cell had one separator too many, shifting every later column).
