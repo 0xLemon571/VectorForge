@@ -41,6 +41,10 @@ def save_index(index: Index, path: str | Path) -> None:
     meta = {"version": FORMAT_VERSION, "type": type(index).__name__, "metric": index.metric_name,
             "dim": index.store.dim, "ids": index.store.ids}
     arrays = {"vectors": index.store.vectors}
+    if index.store.alive_mask() is not None:      # deleted rows: kept as tombstones so row numbers stay valid
+        arrays["alive"] = index.store.alive_mask()
+    if any(m for m in index.store.metadata):
+        meta["metadata"] = index.store.metadata    # one dict (or null) per row; must be JSON-serialisable
     if isinstance(index, IVFIndex):
         meta["params"] = _ivf_params(index)
         arrays.update(centroids=index.centroids, order=index.order, offsets=index.offsets)
@@ -65,9 +69,9 @@ def load_index(path: str | Path) -> Index:
         meta = json.loads(str(z["meta"]))
         if meta.get("version") != FORMAT_VERSION:
             raise ValueError(f"unsupported index file version {meta.get('version')}")
-        store = VectorStore(meta["dim"], capacity=max(len(meta["ids"]), 1))
-        if meta["ids"]:
-            store.add_batch(meta["ids"], z["vectors"])
+        # "alive" and "metadata" are absent in files written before Day 13: all rows live, no metadata.
+        store = VectorStore.from_state(meta["dim"], meta["ids"], z["vectors"],
+                                       z["alive"] if "alive" in z.files else None, meta.get("metadata"))
         if meta["type"] == "FlatIndex":
             return FlatIndex(meta["metric"]).build(store)
         if meta["type"] == "IVFIndex":

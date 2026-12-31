@@ -123,10 +123,10 @@ def test_search_descends_before_searching_layer_0(built, monkeypatch):
         calls.append(stop)
         return out
 
-    def spy_layer(query, entries, ef, layer):
+    def spy_layer(query, entries, ef, layer, allowed=None):
         if layer == 0 and ef == max(h.ef_search, 5):
             starts.append(list(entries))
-        return real_layer(query, entries, ef, layer)
+        return real_layer(query, entries, ef, layer, allowed)
 
     monkeypatch.setattr(h, "_descend", spy_descend)
     monkeypatch.setattr(h, "_search_layer", spy_layer)

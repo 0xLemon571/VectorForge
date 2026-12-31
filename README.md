@@ -20,10 +20,11 @@ indexes so that trade-off can be measured.
 - `ProductQuantizer`: product quantization from scratch (codebooks via the same k-means, encode/decode, asymmetric distance tables for all three metrics); 8-128x compression at D=128 (`DESIGN.md` section 13)
 - `IVFPQIndex`: inverted file over product-quantized residuals, with optional exact re-ranking; the index is 4-8% of the vector memory at 100,000 vectors, but without re-ranking recall stays at or below 0.60 (`DESIGN.md` section 14)
 - Configurable top-K; save/load to a single `.npz` file (all four indexes)
-- CLI: `build`, `search`, `info`
+- Metadata filtering (`where={"lang": "en"}`), deletion (tombstones) and incremental insert (`sync()`) for all four indexes, wrapped by `Collection`
+- CLI: `build`, `search`, `add`, `delete`, `info`
 
-Scope: three ANN indexes, IVF-Flat, HNSW and IVF-PQ. Indexes are built once from a complete store; there is no insert or delete after
-build. Known limits and their measured effects are listed in `DESIGN.md` section 5.
+Scope: three ANN indexes, IVF-Flat, HNSW and IVF-PQ. Rows added after the build are indexed without retraining, which
+works well for data like the original and badly for data from a new distribution (`DESIGN.md` section 15). Known limits and their measured effects are listed in `DESIGN.md` section 5.
 
 ## Demo video
 
@@ -64,12 +65,33 @@ rows, distances = index.search(np.random.rand(128), k=5)
 print(store.ids_for(rows))   # one list of 5 ids per query; a single query comes back as a (1, 5) result
 ```
 
+Insert, delete and filter (`DESIGN.md` section 15):
+
+```python
+from vectorforge.collection import Collection
+from vectorforge.index import IVFIndex
+
+c = Collection(dim=128, index=IVFIndex("cosine", nlist=64, nprobe=8))
+c.add(ids, vectors, metadata=[{"lang": "en", "year": 2024}, ...])   # metadata: one dict (or None) per vector
+c.build()                                                           # first batch trains the index
+c.add(more_ids, more_vectors)                                       # later batches are indexed without retraining
+c.delete(["doc-17"])                                                # never returned again; space is not reclaimed
+c.search(query, k=5, where={"lang": "en", "year": lambda y: y >= 2020})   # [[(id, distance), ...]]
+c.save("index.npz"); c = Collection.load("index.npz")
+```
+
 CLI (vectors come from a `.npy` array of shape `(n, D)`):
 
 ```bash
 .venv/bin/python -m vectorforge build  --vectors data.npy --index ivf --metric cosine --nlist 64 --out index.npz
 .venv/bin/python -m vectorforge search --index index.npz --id 42 -k 5 --nprobe 8
 .venv/bin/python -m vectorforge info   --index index.npz
+
+# metadata (a JSON list with one object per vector), filtered search, insert, delete
+.venv/bin/python -m vectorforge build  --vectors data.npy --index ivf --metadata meta.json --out index.npz
+.venv/bin/python -m vectorforge search --index index.npz --id 42 -k 5 --where lang=en --where year=2024
+.venv/bin/python -m vectorforge add    --index index.npz --vectors more.npy --metadata more_meta.json
+.venv/bin/python -m vectorforge delete --index index.npz --id 42 --id 43
 
 # IVF-PQ: M-byte codes per vector; --rerank re-scores that many candidates exactly (needs the full vectors)
 .venv/bin/python -m vectorforge build  --vectors data.npy --index ivfpq --nlist 256 --pq-m 16 --rerank 100 --out pq.npz
@@ -126,6 +148,15 @@ sh bench/run_day12_sweeps.sh && .venv/bin/python -m bench.plot_ivfpq   # writes 
 
 At 100,000 vectors IVF-PQ is 5-6x faster than brute force at recall >= 0.95 (IVF-Flat: 37-40x) with a 3.7 MB index, but that needs
 re-ranking, which reads the full vectors; see `DESIGN.md` section 14.
+
+Filtering, deletion and insert (about 4 minutes; 10,000 vectors):
+
+```bash
+.venv/bin/python -m bench.dynamic     # writes bench/results/dynamic.json and .csv
+```
+
+With a selective filter (under 10% of the rows kept) exact search over the permitted rows was the fastest option at 10,000 vectors, IVF and IVF-PQ lose recall unless
+`nprobe` is raised, and HNSW stays accurate but is slow; data from a new distribution inserted into IVF or IVF-PQ lowers recall until the index is rebuilt. See `DESIGN.md` section 15.
 
 ## Application: semantic search over 20 Newsgroups
 

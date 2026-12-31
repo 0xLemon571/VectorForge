@@ -26,6 +26,7 @@ from __future__ import annotations
 import numpy as np
 
 from vectorforge.index.base import Index
+from vectorforge.index.ivf import _merge_perm
 from vectorforge.index.kmeans import assign, kmeans
 from vectorforge.quantization import ProductQuantizer
 from vectorforge.store import VectorStore
@@ -96,9 +97,32 @@ class IVFPQIndex(Index):
         self.codes = np.ascontiguousarray(codes[order])
         return self
 
+    def sync(self) -> "IVFPQIndex":
+        """Add the store rows appended since build/sync, with the centroids and codebooks kept as trained.
+
+        Each new vector is assigned to its nearest centroid, its residual is encoded with the existing
+        codebooks and the codes are merged into the lists. Nothing is retrained, so the quantization error
+        of vectors from a new distribution is larger than for the training data (DESIGN.md section 15).
+        """
+        if self.pq is None:
+            raise RuntimeError("index not built; call build(store) first")
+        done, n = len(self.order), len(self.store)
+        if n == done:
+            return self
+        data = self._geometry(self.store.vectors[done:])
+        labels = assign(data, self.centroids)
+        codes = self.pq.encode(data - self.centroids[labels])
+        self.order, self.offsets, perm = _merge_perm(self.order, self.offsets, np.arange(done, n), labels)
+        self.codes = np.ascontiguousarray(np.concatenate([self.codes, codes])[perm])
+        return self
+
     # ----- search --------------------------------------------------------------------------------
-    def search(self, queries: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
-        """Rows are padded with -1 (distance inf) if fewer than k candidates were probed."""
+    def search(self, queries: np.ndarray, k: int, mask: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Rows are padded with -1 (distance inf) if fewer than k candidates were probed.
+
+        With `mask` (or deleted rows), forbidden candidates are dropped before the top-k and before the
+        re-rank shortlist, so the shortlist is filled with permitted rows only.
+        """
         queries = self._check_ready(queries)
         if self.centroids is None or self.codes is None:
             raise RuntimeError("index not built; call build(store) first")
@@ -106,17 +130,18 @@ class IVFPQIndex(Index):
             raise ValueError("k must be >= 1")
         nprobe = min(self.nprobe, len(self.centroids))
         geo = self._geometry(queries)
+        allowed = self._allowed(mask)
         probe_lists, _ = smallest_k(self.metric(geo, self.centroids), nprobe)
 
         rows_out = np.full((len(queries), k), -1, dtype=np.int64)
         dist_out = np.full((len(queries), k), np.inf, dtype=np.float32)
         for qi in range(len(queries)):
-            rows, dist = self._search_one(queries[qi], geo[qi], probe_lists[qi], k)
+            rows, dist = self._search_one(queries[qi], geo[qi], probe_lists[qi], k, allowed)
             rows_out[qi, : len(rows)] = rows
             dist_out[qi, : len(rows)] = dist
         return rows_out, dist_out
 
-    def _search_one(self, query, geo, lists, k):
+    def _search_one(self, query, geo, lists, k, allowed=None):
         off, M = self.offsets, self.M
         spans = [(off[c], off[c + 1]) for c in lists]
         sizes = np.array([b - a for a, b in spans])
@@ -125,6 +150,11 @@ class IVFPQIndex(Index):
         codes = np.concatenate([self.codes[a:b] for a, b in spans])
         rows = np.concatenate([self.order[a:b] for a, b in spans]).astype(np.int64)
         list_of = np.repeat(np.arange(len(lists)), sizes)           # which probed list each candidate is in
+        if allowed is not None:                                     # drop deleted / filtered-out candidates
+            keep = allowed[rows]
+            if not keep.any():
+                return np.empty(0, np.int64), np.empty(0, np.float32)
+            codes, rows, list_of = codes[keep], rows[keep], list_of[keep]
         sub = np.arange(M)[None, :]
         cents = self.centroids[lists]
         if self.metric_name == "dot":

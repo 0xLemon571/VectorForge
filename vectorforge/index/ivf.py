@@ -45,6 +45,27 @@ def _normalise(x: np.ndarray) -> np.ndarray:
     return x / np.maximum(norm, 1e-12)
 
 
+def _merge_lists(order, offsets, new_rows, new_labels):
+    """Insert `new_rows` (with list labels `new_labels`) into CSR lists: returns (order, offsets).
+
+    Old entries keep their relative order inside each list and new ones follow them (stable sort on the
+    list label), so lists stay grouped and sorted by insertion.
+    """
+    return _merge_perm(order, offsets, new_rows, new_labels)[:2]
+
+
+def _merge_perm(order, offsets, new_rows, new_labels):
+    """Same, but also returns `perm`: entry i of the new order is entry perm[i] of (old + new) concatenated.
+    Parallel per-entry arrays (PQ codes) are reordered with it."""
+    nlist = len(offsets) - 1
+    old_labels = np.repeat(np.arange(nlist), np.diff(offsets))
+    labels = np.concatenate([old_labels, new_labels])
+    perm = np.argsort(labels, kind="stable")
+    merged = np.concatenate([order, new_rows.astype(order.dtype)])[perm]
+    new_offsets = np.concatenate([[0], np.cumsum(np.bincount(labels, minlength=nlist))]).astype(offsets.dtype)
+    return merged, new_offsets, perm
+
+
 class IVFIndex(Index):
     def __init__(
         self,
@@ -106,13 +127,36 @@ class IVFIndex(Index):
     def list_sizes(self) -> np.ndarray:
         return np.diff(self.offsets)
 
-    def search(self, queries: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
-        """Rows are padded with -1 (distance inf) if fewer than k candidates were probed."""
+    def sync(self) -> "IVFIndex":
+        """Add the store rows appended since build/sync: each joins the list of its nearest centroid.
+
+        The centroids are NOT retrained, so lists drift out of date if the new data differs from the data
+        the index was built on (DESIGN.md section 15). The CSR arrays (and the list-ordered copy) are
+        repacked, an O(N) pass per call, so add rows in batches rather than one at a time.
+        """
+        if self.centroids is None:
+            raise RuntimeError("index not built; call build(store) first")
+        done, n = len(self.order), len(self.store)
+        if n == done:
+            return self
+        new_rows = np.arange(done, n, dtype=np.int64)
+        new_labels = assign(self._geometry(self.store.vectors[done:]), self.centroids)
+        self.order, self.offsets = _merge_lists(self.order, self.offsets, new_rows, new_labels)
+        self.prepare_layout()
+        return self
+
+    def search(self, queries: np.ndarray, k: int, mask: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Rows are padded with -1 (distance inf) if fewer than k candidates were probed.
+
+        With `mask` (or deleted rows) only permitted rows are scored, but the same `nprobe` lists are
+        probed, so a selective filter can leave fewer than k candidates: raise nprobe in that case.
+        """
         queries = self._check_ready(queries)
         if self.centroids is None or self.order is None:
             raise RuntimeError("index not built; call build(store) first")
         if k < 1:
             raise ValueError("k must be >= 1")
+        allowed = self._allowed(mask)
         nprobe = min(self.nprobe, len(self.centroids))
         # Rank clusters with the same geometry used to build them.
         probe_lists, _ = smallest_k(self.metric(self._geometry(queries), self.centroids), nprobe)
@@ -120,14 +164,14 @@ class IVFIndex(Index):
         rows_out = np.full((len(queries), k), -1, dtype=np.int64)
         dist_out = np.full((len(queries), k), np.inf, dtype=np.float32)
         if len(queries) * nprobe < BATCH_PAIRS_PER_LIST * len(self.centroids):
-            self._scan_each(queries, probe_lists, k, rows_out, dist_out)
+            self._scan_each(queries, probe_lists, k, rows_out, dist_out, allowed)
         else:
             for s in range(0, len(queries), BATCH_CHUNK):
                 sl = slice(s, s + BATCH_CHUNK)
-                self._scan_batched(queries[sl], probe_lists[sl], k, rows_out[sl], dist_out[sl])
+                self._scan_batched(queries[sl], probe_lists[sl], k, rows_out[sl], dist_out[sl], allowed)
         return rows_out, dist_out
 
-    def _scan_each(self, queries, probe_lists, k, rows_out, dist_out) -> None:
+    def _scan_each(self, queries, probe_lists, k, rows_out, dist_out, allowed=None) -> None:
         """One query at a time: join the probed lists (contiguous slices) and score them together."""
         lv, ls, order, off = self.list_vectors, self.list_stats, self.order, self.offsets
         for qi, lists in enumerate(probe_lists):
@@ -140,13 +184,16 @@ class IVFIndex(Index):
                 cand = np.concatenate([order[a:b] for a, b in spans])
                 st = None if ls is None else np.concatenate([ls[a:b] for a, b in spans])
                 x = np.concatenate([lv[a:b] for a, b in spans]) if lv is not None else self.store.vectors[cand]
+            if allowed is not None:                      # drop deleted / filtered-out candidates
+                keep = allowed[cand]
+                cand, x, st = cand[keep], x[keep], None if st is None else st[keep]
             if len(cand) == 0:
                 continue
             idx, d = smallest_k(self.metric(queries[qi : qi + 1], x, st), k)
             rows_out[qi, : idx.shape[1]] = cand[idx[0]]
             dist_out[qi, : idx.shape[1]] = d[0]
 
-    def _scan_batched(self, queries, probe_lists, k, rows_out, dist_out) -> None:
+    def _scan_batched(self, queries, probe_lists, k, rows_out, dist_out, allowed=None) -> None:
         """List-major: for each probed list, score all queries that probe it in one matrix multiply.
 
         Each (query, probed list) pair keeps its own top-k in a slot of width k; a final top-k over
@@ -171,12 +218,18 @@ class IVFIndex(Index):
                 continue
             members = by_list[s:e]
             qs, slots = pair_query[members], pair_slot[members]
-            d = self.metric(queries[qs], self._candidates(a, b), None if ls is None else ls[a:b])
-            kc = min(k, b - a)
+            cand, x, st = order[a:b], self._candidates(a, b), None if ls is None else ls[a:b]
+            if allowed is not None:
+                keep = allowed[cand]
+                if not keep.any():
+                    continue
+                cand, x, st = cand[keep], x[keep], None if st is None else st[keep]
+            d = self.metric(queries[qs], x, st)
+            kc = min(k, len(cand))
             idx, dd = smallest_k(d, kc)
             cols = slots[:, None] * k + np.arange(kc)[None, :]
             slot_d[qs[:, None], cols] = dd
-            slot_r[qs[:, None], cols] = order[a:b][idx]
+            slot_r[qs[:, None], cols] = cand[idx]
 
         idx, d = smallest_k(slot_d, k)
         take = np.arange(nq)[:, None]

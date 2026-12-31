@@ -172,9 +172,14 @@ class HNSWIndex(Index):
     # ---- searching -------------------------------------------------------------------------------
 
     def _search_layer(
-        self, query: np.ndarray, entries: list[int], ef: int, layer: int
+        self, query: np.ndarray, entries: list[int], ef: int, layer: int, allowed: np.ndarray | None = None
     ) -> list[tuple[float, int]]:
         """Best-first search of one layer. Returns up to `ef` (distance, row) pairs, nearest first.
+
+        With `allowed` (boolean per row), the walk still passes THROUGH forbidden nodes (they keep the graph
+        connected, exactly like deleted nodes) but only permitted nodes are kept as results. Until `ef`
+        permitted nodes are found the walk cannot stop, so a very selective filter makes it visit much of
+        the graph (measured in DESIGN.md section 15).
 
         `candidates` is a min-heap of nodes still to expand; `best` holds the ef nearest seen so far
         as a max-heap (distances negated). The search stops when the nearest unexpanded candidate is
@@ -184,7 +189,7 @@ class HNSWIndex(Index):
         d0 = self._dist(query, entries)
         candidates = [(float(d), r) for d, r in zip(d0, entries)]
         heapq.heapify(candidates)
-        best = [(-d, r) for d, r in candidates]
+        best = [(-d, r) for d, r in candidates if allowed is None or allowed[r]]
         heapq.heapify(best)
         while len(best) > ef:
             heapq.heappop(best)
@@ -199,20 +204,37 @@ class HNSWIndex(Index):
             for d, nb in zip(self._dist(query, fresh).tolist(), fresh):
                 if len(best) < ef or d < -best[0][0]:
                     heapq.heappush(candidates, (d, nb))
-                    heapq.heappush(best, (-d, nb))
-                    if len(best) > ef:
-                        heapq.heappop(best)
+                    if allowed is None or allowed[nb]:
+                        heapq.heappush(best, (-d, nb))
+                        if len(best) > ef:
+                            heapq.heappop(best)
         return sorted((-nd, r) for nd, r in best)
 
-    def search(self, queries: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    def sync(self) -> "HNSWIndex":
+        """Insert the store rows appended since build/sync: HNSW supports insertion natively, so this is
+        the same `_insert` that build uses, one row at a time. Cost per row does not grow with N."""
+        if self.store is None:
+            raise RuntimeError("index not built; call build(store) first")
+        done, n = len(self.levels), len(self.store)
+        if n == done:
+            return self
+        extra = vector_stats(self.metric_name, self.store.vectors[done:])
+        if self._stats is not None:
+            self._stats = np.concatenate([self._stats, extra])
+        for row in range(done, n):
+            self._insert(row)
+        return self
+
+    def search(self, queries: np.ndarray, k: int, mask: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         queries = self._check_ready(queries)
         if k < 1:
             raise ValueError("k must be >= 1")
+        allowed = self._allowed(mask)
         rows = np.full((len(queries), k), -1, dtype=np.int64)
         dists = np.full((len(queries), k), np.inf, dtype=np.float32)
         ef = max(self.ef_search, k)
         for i, q in enumerate(queries):
-            found = self._search_layer(q, self._descend(q, 0), ef, 0)[:k]
+            found = self._search_layer(q, self._descend(q, 0), ef, 0, allowed)[:k]
             rows[i, : len(found)] = [r for _, r in found]
             dists[i, : len(found)] = [d for d, _ in found]
         return rows, dists

@@ -34,6 +34,7 @@ vectorforge/        library package
   topk.py           smallest_k(): top-K selection (used by every index)
   store.py          VectorStore (used by indexes, persistence, CLI)
   persistence.py    save_index / load_index (depends on store, index/*)
+  collection.py     Collection: store + index with add / delete / filtered search / save / load (depends on persistence; section 15)
   quantization.py   ProductQuantizer: train, encode, decode, ADC tables (depends on index/kmeans, metrics; used by index/ivfpq.py; section 13)
   cli.py, __main__.py   command line (depends on everything above)
   index/
@@ -44,9 +45,9 @@ vectorforge/        library package
     hnsw.py         HNSWIndex (depends on base, metrics, store)
 app/                semantic-search application (corpus, embedder, ingest, search, evaluate, __main__); needs
                     requirements.txt; derived files go to app/data/ (git-ignored)
-tests/              pytest suites: test_core, test_ivf, test_optimisations, test_hnsw, test_hnsw_integration, test_list_copy, test_persistence, test_cli, test_bench,
+tests/              pytest suites: test_core, test_dynamic, test_bench_dynamic, test_ivf, test_optimisations, test_hnsw, test_hnsw_integration, test_list_copy, test_persistence, test_cli, test_bench,
                     test_plot, test_app, test_app_search (app_helpers.py holds the fake embedder they share)
-bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py, optimise.py, hnsw_baseline.py);
+bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py, optimise.py, hnsw_baseline.py, dynamic.py);
                     run_day3_sweeps.sh reproduces results/ (json/csv per sweep, plots/, summary.md);
                     results/before_optimisation/ keeps the earlier sweep outputs
 reports/            daily study reports (not part of the library)
@@ -56,18 +57,20 @@ reports/            daily study reports (not part of the library)
 |---|---|
 | `metrics.py` | Cosine, Euclidean, dot distances; all "smaller is better" |
 | `topk.py` | Shared top-K selection |
-| `store.py` | Vector storage, validation, id mapping |
-| `index/base.py` | `Index` interface: `build`, `search`, `memory_bytes` |
+| `store.py` | Vector storage, validation, id mapping, per-row metadata, tombstone deletion, `mask(where)` |
+| `collection.py` | `Collection`: store and index together; `add` (indexes new rows), `delete`, `search(where=...)`, `save` / `load` |
+| `index/base.py` | `Index` interface: `build`, `sync` (index rows added later), `search(queries, k, mask=None)`, `memory_bytes` |
 | `index/flat.py` | Exact brute-force baseline |
 | `index/kmeans.py` | k-means++ init and Lloyd iterations |
 | `index/ivf.py` | IVF-Flat approximate index |
 | `index/hnsw.py` | HNSW approximate index: layered graph, level sampling, insertion, neighbour heuristic, layer search |
-| `persistence.py` | `.npz` save/load for Flat, IVF and HNSW; per-index state |
-| `cli.py` | `build` / `search` / `info` commands |
+| `persistence.py` | `.npz` save/load for Flat, IVF, HNSW and IVF-PQ; per-index state, deletion flags and metadata |
+| `cli.py` | `build` / `search` / `add` / `delete` / `info` commands |
 | `bench/datasets.py` | Seeded synthetic datasets (clustered, overlapping, gaussian) |
 | `bench/evaluate.py` | Recall, latency, memory, speedup for one built index; algorithm registry |
 | `bench/run.py` | Parameter sweeps (IVF and HNSW), result files, benchmark CLI |
 | `bench/plot_hnsw.py` | HNSW plots and `summary_hnsw.md`, with the best IVF setting alongside |
+| `bench/dynamic.py` | Day 13 measurements: filtered search, deletion, incremental insert (`results/dynamic.json` / `.csv`) |
 | `bench/run_day10_sweeps.sh` | Reproduces the HNSW sweeps |
 | `bench/list_copy.py` | Memory/latency of IVF with and without the list-ordered copy |
 | `bench/plot.py` | Plots and `summary.md` generated from the result files |
@@ -92,6 +95,8 @@ uses sentence-transformers (with torch) and scikit-learn (dataset download only)
 | Distance maths | `metrics.py` |
 | Top-K behaviour | `topk.py` |
 | Validation of inserted data | `store.py` |
+| Metadata matching rules (`where`) | `VectorStore.mask` in `store.py` |
+| How an index skips deleted / filtered rows or takes new rows | `search(mask=...)` and `sync()` in each `index/*.py`; `Index._allowed` in `index/base.py` |
 | IVF behaviour | `index/ivf.py` |
 | HNSW behaviour (neighbour choice, descent, layer search) | `index/hnsw.py` (`_select_neighbours`, `_descend`, `_search_layer`) |
 | Clustering | `index/kmeans.py` |
@@ -268,8 +273,10 @@ Memory (bytes):
 - **IVF with dot product:** clusters are built with L2 distance, which does not match maximum
   inner-product ordering. Measured: recall@10 at nprobe=1 was 0.759 for `dot` against 0.973 for
   Euclidean (section 6.5).
-- **Static indexes:** IVF is built from a complete store; there is no insert or delete after
-  build (planned).
+- **Insert and delete (Day 13, section 15):** `sync()` adds rows to a built index without retraining. IVF and IVF-PQ keep their
+  centroids and codebooks, so data from a new distribution is indexed badly (recall 0.72 against 1.00 for a rebuild in the
+  one shifted-data test, section 15.2). Deletion is a tombstone: nothing is reclaimed, `len(store)` still counts dead rows,
+  and there is no compaction (rebuild from the live rows instead).
 - **Python-level search loop:** single IVF queries are still processed in a Python loop (the batch path loops
   over lists instead); Flat is vectorised. The code adds no threading of its own (NumPy's BLAS may). The
   per-call NumPy overhead is why IVF gives little speedup at N = 1,000 (section 6.3, and section 8 for what
@@ -293,10 +300,12 @@ Memory (bytes):
 - **Timing noise:** reported latencies reproduce to about 5-12% (median) between independent runs, with
   occasional outliers; speedup differences below roughly 20-30% between configurations are not
   meaningful (section 6.4).
-- **HNSW:** no dynamic insert/delete. Insert and search are Python loops, so a build takes 152-468 s at 100,000
+- **HNSW:** insert and search are Python loops, so a build takes 152-468 s at 100,000
   vectors (section 12) against about 1 s for IVF, and HNSW is slower than IVF at every size tested. With
-  `heuristic=False` the graph can leave nodes unreachable (section 11). The random generator is not saved, so an
-  index loaded from disk would draw different levels for any vectors added later (no insertion after build exists yet).
+  `heuristic=False` the graph can leave nodes unreachable (section 11). The random generator is not saved (it is re-seeded on
+  load), so vectors inserted into a LOADED index draw different levels than they would have in the original process; the
+  graph is valid, but it is not the graph a single uninterrupted run would have produced. Deleted nodes stay in the graph as
+  waypoints. A selective filter makes a search walk much of the graph (section 15.1).
 - **IVF-PQ** (section 14): without re-ranking its recall stays at or below 0.60 at 100,000 vectors; with re-ranking it needs the full vectors in memory, so its memory saving is real only for the approximate mode. It is slower than IVF-Flat at every size tested. Re-ranking values above 100 and `nbits` other than 8 were not benchmarked. The combined memory-versus-accuracy plots are `plots/ivfpq_memory_vs_recall_<N>.png`
   (IVF-Flat's index is about as large as the vectors, 102-109%, whatever the setting; HNSW's is 20-80% depending on M).
 
@@ -512,7 +521,7 @@ checks it (`pytest` runs all of them: 93 tests at the time of writing).
 | FR3 brute-force search | `index/flat.py` | `test_core.py` (equals a full sort, 3 metrics) | exact baseline for every recall figure |
 | FR4 at least one ANN algorithm from scratch | `index/ivf.py` with `index/kmeans.py` (own k-means++ and Lloyd); `index/hnsw.py`; `index/ivfpq.py` (IVF with product-quantized lists) | `test_ivf.py`, `test_optimisations.py`, `test_hnsw.py`, `test_ivfpq.py` | section 6 (IVF, synthetic), section 7 (IVF, real embeddings), section 12 (HNSW), section 14 (IVF-PQ) |
 | FR5 configurable top-K | `k` argument on every `search`; `-k` on the CLI; `topk.py` | `test_core.py`, `test_ivf.py`, `test_cli.py` | - |
-| FR6 bulk insert and index build | `VectorStore.add_batch`, `Index.build(store)`, `build` CLI command | `test_core.py`, `test_cli.py` | build times in section 6 and 8 |
+| FR6 bulk insert and index build | `VectorStore.add_batch`, `Index.build(store)`, `build` CLI command; later inserts through `Index.sync()`, `Collection.add`, `add` CLI command | `test_core.py`, `test_cli.py`, `test_dynamic.py` | build times in section 6 and 8; insert in section 15.2 |
 | FR7 save and load | `persistence.py` (`.npz`, no pickle, atomic write) for Flat, IVF, HNSW and IVF-PQ | `test_persistence.py`, `test_hnsw_integration.py`, `test_ivfpq.py` (identical graph and results after a round trip; layout rebuilt on load in `test_optimisations.py`) | - |
 | FR8 CLI / API / library | `python -m vectorforge {build,search,info}`; the Python API in the README; `python -m app` | `test_cli.py`, `test_hnsw_integration.py`, `test_app_search.py` | README usage examples were run as written |
 | FR9 benchmark ANN against brute force | `bench/` | `test_bench.py`, `test_plot.py`, `test_hnsw_integration.py` | sections 6 and 12: 1k / 10k / 100k vectors, D = 128, recall@10, latency, build time, memory, speedup, nlist/nprobe and M/ef_construction/ef_search sweeps, plots |
@@ -525,7 +534,8 @@ the index code.
 
 Benchmark scope against the required minimum: sizes 1,000 / 10,000 / 100,000 and D = 128 are covered for IVF-Flat on
 synthetic data (section 6), and D = 384 on real embeddings at 17,325 vectors (section 7). The 1,000,000-vector
-benchmark, multithreading, dynamic insert/delete and metadata filtering are not implemented. Product quantization is a
+benchmark and multithreading are not implemented. Dynamic insert/delete and metadata filtering exist for all four indexes
+(section 15), measured at 10,000 vectors only. Product quantization is a
 quantizer (section 13) and a searchable, saved IVF-PQ index (section 14). HNSW is a
 second ANN algorithm (`index/hnsw.py`), saved, exposed in the CLI and benchmarked against brute force (section 12).
 
@@ -537,6 +547,7 @@ sh bench/run_day3_sweeps.sh && .venv/bin/python -m bench.plot     # section 6 (a
 sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # section 12 (about 45 minutes: the 100,000-vector builds take 2.5-8 minutes each)
 .venv/bin/python -m bench.pq_quantizer              # section 13 (about 7 minutes)
 sh bench/run_day12_sweeps.sh && .venv/bin/python -m bench.plot_ivfpq   # section 14 (about 15 minutes)
+.venv/bin/python -m bench.dynamic                   # section 15 (about 4 minutes: the HNSW builds dominate)
 .venv/bin/python -m bench.optimise --compare        # section 8.3 (needs both --label before and after runs on disk)
 .venv/bin/python -m app.ingest && .venv/bin/python -m app evaluate --text-queries   # section 7 (downloads the dataset and model)
 ```
@@ -908,3 +919,129 @@ Twenty-three deliberate breakages of the index, persistence, CLI and harness in 
 three survived: the training-sample cap and the sweep's skip of `nprobe` > `nlist` (tests added, now caught) and removing the
 `nprobe` clamp, which is an equivalent change because `smallest_k` already limits itself to the number of lists. The plot test
 also found a real bug in my first summary table (a missing-value cell had one separator too many, shifting every later column).
+
+
+## 15. Inserting, deleting and filtering (Day 13)
+
+### 15.1 How it works
+
+One mechanism serves deletion and metadata filtering: **a boolean `mask` over store rows**. `Index.search(queries, k, mask=None)`
+may only return rows where the mask is True, and rows that were deleted are always excluded (`Index._allowed` combines the
+two; with no deletion and no mask it returns `None` and the search code runs exactly as before).
+
+**Store (`store.py`).** Every row can carry a metadata dict. `delete` is a **tombstone**: the row keeps its position (so every
+index's row numbers stay valid), is flagged dead, and its id is released, so the id may be added again and then gets a new row.
+Consequently `len(store)` counts rows including dead ones and `store.n_alive` counts live ones. `store.mask(where)` makes the
+boolean array in one Python pass over the metadata (O(rows)); `where` is `{field: value}` (equality), `{field: [values]}`
+(membership), `{field: function}`, or a function of the whole dict, and a row lacking the field never matches.
+
+**Search with a mask, per index.**
+
+| Index | What happens to forbidden rows |
+|---|---|
+| Flat | the search runs on the permitted rows only (a gather of `vectors[permitted]`), so it stays exact |
+| IVF | forbidden candidates are dropped from each probed list before scoring (both the one-query and the list-major batch path) |
+| IVF-PQ | dropped before the top-k and before the re-rank shortlist, so the shortlist is filled with permitted rows |
+| HNSW | the walk still passes **through** forbidden nodes (they keep the graph connected) but only permitted nodes enter the result set; the walk cannot stop until `ef` permitted nodes were found |
+
+The same `nprobe` lists are probed under a filter, so a selective filter can leave fewer than `k` candidates; the result is
+then padded with row -1 / distance inf as before (Flat returns fewer columns). Raise `nprobe` or `ef_search`, or filter first
+and search exactly.
+
+**Insert.** `store.add_batch` appends rows; `index.sync()` indexes every row appended since the last `build` / `sync`.
+Nothing is retrained.
+- IVF: each new row joins the list of its nearest (cosine: normalised) centroid; the CSR arrays and the list-ordered copy are
+  repacked, an O(N) pass per call, so add rows in batches.
+- IVF-PQ: the residual to the nearest centroid is encoded with the existing codebooks and the codes are merged into the lists
+  with the same permutation as the row ids.
+- HNSW: the same `_insert` that `build` uses, one row at a time. With the same seed, building on the first half and syncing the
+  second half gives exactly the graph that a single build over everything gives (tested link for link).
+- Flat: nothing to do.
+`Collection` (`collection.py`) wires this together: `add` stores the vectors and calls `sync()` once the index is built,
+`search(..., where=...)` computes the mask and returns `(id, distance)` pairs.
+
+**Persistence.** The `.npz` file gains an optional `alive` array and a `metadata` list (JSON, so metadata must be
+JSON-serialisable). Both are written only when there is a deletion or any metadata, so files without them hold the same entries as
+before Day 13, and files written before Day 13 load unchanged. `FORMAT_VERSION` stays 1. Dead rows are saved (their ids may
+repeat a live id), so row numbers survive a round trip.
+
+**CLI.** `build --metadata file.json`, `add --index idx.npz --vectors more.npy [--ids ...] [--metadata ...]`,
+`delete --index idx.npz --id X [--id Y ...]`, `search ... --where field=value` (repeatable, value read as JSON when it parses).
+`add` and `delete` rewrite the index file.
+
+### 15.2 Measurements (`python -m bench.dynamic`, results in `bench/results/dynamic.json` / `.csv`)
+
+Setup: `overlapping` data, N = 10,000, D = 128, Euclidean, K = 10, 200 queries, one build per index
+(IVF/IVF-PQ `nlist` = 100, IVF-PQ M = 16 with `rerank` 100, HNSW M = 16, `ef_construction` = 100). Recall is against exact
+search over the same permitted rows. Latency is one query per call, median of three passes, and **does not include building the
+mask**, which cost 3.1-5.3 ms per 10,000 rows here (one measurement per selectivity). The metadata is a random integer 0-99 per row,
+unrelated to where the vector lies; "1%" is bucket 0, which happened to hold 0.8% of the rows. Single run; latency differences
+under about 20-30% are not meaningful (section 6.4).
+
+**Filtered search** (recall@10 / ms per query; "ret" = share of the 10 result slots that were filled when below 1):
+
+| Rows kept | Flat (exact) | IVF nprobe 2 / 8 / 32 | IVF-PQ (rerank 100) nprobe 2 / 8 / 32 | HNSW ef 10 / 50 / 200 |
+|---|---|---|---|---|
+| 100% (no filter) | 1.000 / 0.276 | 0.994 / 0.052, 1.000 / 0.092, 1.000 / 0.174 | 0.994 / 0.219, 1.000 / 0.410, 1.000 / 0.839 | 0.984 / 0.280, 1.000 / 0.724, 1.000 / 2.405 |
+| 50% | 1.000 / 0.332 | 0.994 / 0.069, 1.000 / 0.131, 1.000 / 0.294 | 0.994 / 0.194, 1.000 / 0.361, 1.000 / 0.665 | 0.998 / 0.347, 1.000 / 1.080, 1.000 / 4.680 |
+| 10% | 1.000 / 0.092 | 0.906 (ret 0.98) / 0.057, 0.953 / 0.093, 0.995 / 0.237 | 0.906 (ret 0.98) / 0.198, 0.953 / 0.289, 0.993 / 0.477 | 0.978 / 0.907, 1.000 / 4.614, 1.000 / 14.250 |
+| 0.8% | 1.000 / 0.029 | 0.147 (ret 0.29) / 0.051, 0.372 (ret 0.98) / 0.077, 0.803 / 0.227 | 0.147 (ret 0.29) / 0.152, 0.372 (ret 0.98) / 0.240, 0.803 / 0.408 | 0.995 / 10.453, 1.000 / 23.102, 1.000 / 26.440 |
+
+**Deletion** (20% of the ids deleted at random, recall against exact search over the live rows): Flat 1.000 / 0.468 ms; IVF
+0.995 / 0.070, 1.000 / 0.144, 1.000 / 0.320; IVF-PQ 0.995 / 0.212, 1.000 / 0.377, 1.000 / 0.764; HNSW 0.994 / 0.258, 1.000 / 0.669,
+1.000 / 2.587 (settings as above).
+
+**Insert** (`sync()` of the second 5,000 vectors against a fresh build on all 10,000; recall at the two lowest-effort settings):
+
+| Data | Index | recall after sync / after rebuild | time: build first half + sync second half / build all |
+|---|---|---|---|
+| second half from the same distribution | IVF nprobe 2, 8 | 0.993 / 0.994, 1.000 / 1.000 | 0.030 s + 0.002 s / 0.053 s |
+| | IVF-PQ nprobe 2, 8 | 0.993 / 0.994, 1.000 / 1.000 | 0.77 s + 0.018 s / 1.64 s |
+| | HNSW ef 10, 50 | 0.984 / 0.984, 1.000 / 1.000 | 7.6 s + 7.9 s / 15.7 s |
+| second half from different cluster centres, queries from them | IVF nprobe 2, 8 | **0.416 / 1.000, 0.719 / 1.000** | 0.030 s + 0.002 s / 0.045 s |
+| | IVF-PQ nprobe 2, 8 | **0.416 / 1.000, 0.719 / 1.000** | 0.96 s + 0.022 s / 1.62 s |
+| | HNSW ef 10, 50 | 0.989 / 0.989, 1.000 / 1.000 | 7.0 s + 7.9 s / 15.6 s |
+
+### 15.3 What the results show
+
+- **Deleting costs almost nothing in recall.** With 20% of the rows dead, every index stayed within 0.01 of its no-deletion recall
+  (the largest difference: HNSW `ef` 10, 0.994 against 0.984; IVF and IVF-PQ at `nprobe` 2, 0.995 against 0.994; the other settings
+  are identical to three decimals; compare the 100% row above). Dead candidates are simply skipped. Flat got slower (0.468 ms against 0.276 ms, same run of the script), most likely
+  because it now gathers the live rows before each scan (not profiled).
+- **Selective filters hurt the partitioned indexes, not the graph.** At 0.8% of the rows kept, IVF and IVF-PQ at `nprobe` 8 find 0.372 of the true neighbours and
+  at `nprobe` 2 fill only 29% of the result slots: the probed lists simply hold too few permitted rows. Probing more lists repairs it
+  (0.803 at 32), at the price of scanning more. HNSW stays at 0.995-1.000 but takes 10-26 ms per query (11-37x the unfiltered time at the same `ef`),
+  consistent with a walk that cannot stop before it has seen `ef` permitted nodes; I did not profile the walk to confirm that.
+- **At this size, exact search over the permitted rows beat every approximate index once at most 10% of the rows were kept.** At 10%,
+  Flat was exact and 0.092 ms; the only approximate settings with recall at or above 0.99 were slower or equal (IVF nprobe 32:
+  0.237 ms). At 0.8%, Flat was exact at 0.029 ms. This is N = 10,000, where a full scan costs 0.28 ms; at larger N the full scan of the
+  permitted rows grows with N times the fraction kept, and the cost of building the mask (a Python pass over all rows) also grows
+  linearly. I did not measure either at 100,000.
+- **Insert from the same distribution loses nothing measurable; insert from a new distribution breaks IVF and IVF-PQ.** After syncing
+  data from different cluster centres, recall at `nprobe` 8 was 0.719 against 1.000 for a rebuild, and 0.416 against 1.000 at `nprobe` 2:
+  the new points were assigned to centroids that were trained on the old data. HNSW was unaffected in this test (0.989 and 1.000 either way),
+  as expected for a method that does not depend on trained partitions. This is one pair of distributions, not a general statement about drift.
+- **Insert is much cheaper than rebuilding for IVF and IVF-PQ** (2 ms and 18-22 ms for 5,000 vectors, against 45-53 ms and 1.6 s), since only
+  assignment (and encoding) is done. HNSW has no such advantage: inserting 5,000 vectors took 7.9 s, about the same as building the first 5,000 (7.0-7.6 s), so
+  the cost per inserted vector did not grow between 5,000 and 10,000 vectors.
+- **Limits of the evidence.** The data is easy: unfiltered recall is 0.994-1.000 for every index at `nprobe` >= 2 / `ef` >= 50, so differences at
+  the ceiling are invisible; the filter is random and unrelated to vector position (a filter aligned with the query's region behaves differently
+  and was not measured); 10,000 vectors only; one run.
+
+### 15.4 Tests (`tests/test_dynamic.py`, 49 tests; `tests/test_bench_dynamic.py`, 3 tests)
+
+Store: metadata validation and that a rejected batch changes nothing; delete semantics (an unknown id deletes nothing, duplicates, `len` vs `n_alive`, an id
+can be added again and gets a new row); dead flags survive store growth; every `where` form, "missing field never matches", dead rows excluded; `from_state`.
+Search, for all four indexes with parameters that make each exact: a mask gives exactly the independently computed brute force over the permitted rows; deleted
+rows are never returned, even when each query's true nearest neighbour is deleted; mask and deletion combine; an empty permission set returns nothing (Flat: no
+columns, ANN: padding); a wrong-length mask is rejected; IVF on both scan paths with and without `list_copy`; IVF padding under a filter; cosine. Without
+re-ranking, a mask does not change the approximate score of the rows it keeps. Sync: idempotent; IVF rows sit in their nearest list, old rows keep their order, the
+list-ordered copy is refreshed, cosine uses the normalised geometry (norms spanning six orders of magnitude); IVF-PQ keeps its codebooks and each stored code is the
+encoding of its own row; HNSW sync equals a full build link for link (also for `dot`, which has no norms); every synced row is found as its own nearest
+neighbour; sync before build is an error. Persistence for all four indexes with deletions, a re-used id and metadata, and that a file without them is in the earlier
+format. `Collection` end to end, CLI `add` / `delete` / `search --where` / `info`, text ids.
+Forty-one deliberate breakages in a scratch copy: thirty-eight were caught at once. Three survived: one equivalent change (re-marking appended rows as alive, which
+they already are; the line was removed), and two real gaps that I closed with tests: cosine `sync` without normalising (the first attempt used norms between 0.1 and 10,
+which did not change any assignment on well-separated clusters, so it still passed; six orders of magnitude does), and IVF-PQ filtering that misaligned the per-list lookup
+tables (hidden because my first tests re-ranked every candidate exactly, so approximate scores never mattered). While wiring this in, `test_hnsw.py`'s spy on `_search_layer`
+needed the new optional argument in its signature, and `info` had to keep its original output text (`vectors=N dim=D ...`), which an existing test pins down.
