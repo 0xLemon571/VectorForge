@@ -35,6 +35,7 @@ vectorforge/        library package
   store.py          VectorStore (used by indexes, persistence, CLI)
   persistence.py    save_index / load_index (depends on store, index/*)
   collection.py     Collection: store + index with add / delete / filtered search / save / load (depends on persistence; section 15)
+  parallel.py       parallel_search: a query batch on several threads (depends on index/base; section 16)
   quantization.py   ProductQuantizer: train, encode, decode, ADC tables (depends on index/kmeans, metrics; used by index/ivfpq.py; section 13)
   cli.py, __main__.py   command line (depends on everything above)
   index/
@@ -45,7 +46,7 @@ vectorforge/        library package
     hnsw.py         HNSWIndex (depends on base, metrics, store)
 app/                semantic-search application (corpus, embedder, ingest, search, evaluate, __main__); needs
                     requirements.txt; derived files go to app/data/ (git-ignored)
-tests/              pytest suites: test_core, test_dynamic, test_bench_dynamic, test_ivf, test_optimisations, test_hnsw, test_hnsw_integration, test_list_copy, test_persistence, test_cli, test_bench,
+tests/              pytest suites: test_core, test_dynamic, test_bench_dynamic, test_parallel, test_bench_large, test_ivf, test_optimisations, test_hnsw, test_hnsw_integration, test_list_copy, test_persistence, test_cli, test_bench,
                     test_plot, test_app, test_app_search (app_helpers.py holds the fake embedder they share)
 bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py, optimise.py, hnsw_baseline.py, dynamic.py);
                     run_day3_sweeps.sh reproduces results/ (json/csv per sweep, plots/, summary.md);
@@ -59,6 +60,7 @@ reports/            daily study reports (not part of the library)
 | `topk.py` | Shared top-K selection |
 | `store.py` | Vector storage, validation, id mapping, per-row metadata, tombstone deletion, `mask(where)` |
 | `collection.py` | `Collection`: store and index together; `add` (indexes new rows), `delete`, `search(where=...)`, `save` / `load` |
+| `parallel.py` | `parallel_search(index, queries, k, workers, mask, chunk)`: the same answer as `index.search`, on a thread pool |
 | `index/base.py` | `Index` interface: `build`, `sync` (index rows added later), `search(queries, k, mask=None)`, `memory_bytes` |
 | `index/flat.py` | Exact brute-force baseline |
 | `index/kmeans.py` | k-means++ init and Lloyd iterations |
@@ -71,6 +73,8 @@ reports/            daily study reports (not part of the library)
 | `bench/run.py` | Parameter sweeps (IVF and HNSW), result files, benchmark CLI |
 | `bench/plot_hnsw.py` | HNSW plots and `summary_hnsw.md`, with the best IVF setting alongside |
 | `bench/dynamic.py` | Day 13 measurements: filtered search, deletion, incremental insert (`results/dynamic.json` / `.csv`) |
+| `bench/parallel.py` | Day 14: throughput of threaded query batches against the serial runs they must be compared with (`results/parallel_<tag>.json` / `.csv`) |
+| `bench/large.py` | Day 14: the 1,000,000-vector benchmark for brute force, IVF and IVF-PQ, data generated in chunks (`results/large_1000000.json` / `.csv`) |
 | `bench/run_day10_sweeps.sh` | Reproduces the HNSW sweeps |
 | `bench/list_copy.py` | Memory/latency of IVF with and without the list-ordered copy |
 | `bench/plot.py` | Plots and `summary.md` generated from the result files |
@@ -278,7 +282,7 @@ Memory (bytes):
   one shifted-data test, section 15.2). Deletion is a tombstone: nothing is reclaimed, `len(store)` still counts dead rows,
   and there is no compaction (rebuild from the live rows instead).
 - **Python-level search loop:** single IVF queries are still processed in a Python loop (the batch path loops
-  over lists instead); Flat is vectorised. The code adds no threading of its own (NumPy's BLAS may). The
+  over lists instead); Flat is vectorised. The library's own code is single-threaded (NumPy's BLAS may use threads); `parallel_search` (section 16) adds an optional thread pool on top. The
   per-call NumPy overhead is why IVF gives little speedup at N = 1,000 (section 6.3, and section 8 for what
   the Day 6 work changed).
 - **IVF memory:** because of the list-ordered copy (section 2.5), an `IVFIndex` costs about as much memory as
@@ -290,7 +294,7 @@ Memory (bytes):
 - **List imbalance:** IVF latency depends on how evenly k-means splits the data.
 - **Everything in RAM:** store and index are loaded fully into memory; no memory-mapping.
 - **Ids** must be JSON-serialisable (int or str) to be saved.
-- **Concurrency:** the structures are not designed for concurrent mutation.
+- **Concurrency:** concurrent *searches* are safe (nothing in `search` changes shared state; tested with many threads on one index); adding, deleting or syncing while a search runs is not, and nothing locks against it.
 - **Section 6 benchmarks use synthetic data only:** results will not transfer unchanged to real embeddings.
   Even the `overlapping` set is easier than typical embeddings; `gaussian` is the worst case. Real-embedding behaviour is
   measured in section 7 (held-out queries): it needs much more probing than the synthetic clustered data.
@@ -506,8 +510,8 @@ Each timing is a median of repeated passes on one run; differences under roughly
 - **Remaining single-query profile** (`python -m bench.overhead`, shares): at N = 100,000, 23% in `_scan_each`,
   22% in `euclidean_distance`, 16% in `argpartition`; at N = 1,000, 25% `euclidean_distance`, 16% `smallest_k`,
   16% `_scan_each`. The per-call NumPy overhead has shrunk, not disappeared.
-- **Not done:** multithreading, a smaller `nlist` at 100,000 (the grid edge), and reducing the scan work itself
-  (for example with quantisation, planned).
+- **Not done:** a smaller `nlist` at 100,000 (the grid edge). Multithreading was tried on Day 14 (section 16) and reducing the scan
+  work by quantisation was done on Days 11-12 (sections 13-14).
 
 ## 9. Requirements coverage
 
@@ -523,7 +527,7 @@ checks it (`pytest` runs all of them: 93 tests at the time of writing).
 | FR5 configurable top-K | `k` argument on every `search`; `-k` on the CLI; `topk.py` | `test_core.py`, `test_ivf.py`, `test_cli.py` | - |
 | FR6 bulk insert and index build | `VectorStore.add_batch`, `Index.build(store)`, `build` CLI command; later inserts through `Index.sync()`, `Collection.add`, `add` CLI command | `test_core.py`, `test_cli.py`, `test_dynamic.py` | build times in section 6 and 8; insert in section 15.2 |
 | FR7 save and load | `persistence.py` (`.npz`, no pickle, atomic write) for Flat, IVF, HNSW and IVF-PQ | `test_persistence.py`, `test_hnsw_integration.py`, `test_ivfpq.py` (identical graph and results after a round trip; layout rebuilt on load in `test_optimisations.py`) | - |
-| FR8 CLI / API / library | `python -m vectorforge {build,search,info}`; the Python API in the README; `python -m app` | `test_cli.py`, `test_hnsw_integration.py`, `test_app_search.py` | README usage examples were run as written |
+| FR8 CLI / API / library | `python -m vectorforge {build,search,add,delete,info}`; the Python API in the README; `python -m app` | `test_cli.py`, `test_hnsw_integration.py`, `test_app_search.py` | README usage examples were run as written |
 | FR9 benchmark ANN against brute force | `bench/` | `test_bench.py`, `test_plot.py`, `test_hnsw_integration.py` | sections 6 and 12: 1k / 10k / 100k vectors, D = 128, recall@10, latency, build time, memory, speedup, nlist/nprobe and M/ef_construction/ef_search sweeps, plots |
 | FR10 practical application | `app/` semantic search over 20 Newsgroups | `test_app.py`, `test_app_search.py` (fake embedder, no torch needed) | section 7 (held-out recall and latency on real embeddings) |
 
@@ -534,7 +538,8 @@ the index code.
 
 Benchmark scope against the required minimum: sizes 1,000 / 10,000 / 100,000 and D = 128 are covered for IVF-Flat on
 synthetic data (section 6), and D = 384 on real embeddings at 17,325 vectors (section 7). The 1,000,000-vector
-benchmark and multithreading are not implemented. Dynamic insert/delete and metadata filtering exist for all four indexes
+benchmark (brute force, IVF and IVF-PQ; section 16) uses one synthetic dataset; HNSW is not run at that size. Multithreaded query
+batches exist and were measured (section 16). Dynamic insert/delete and metadata filtering exist for all four indexes
 (section 15), measured at 10,000 vectors only. Product quantization is a
 quantizer (section 13) and a searchable, saved IVF-PQ index (section 14). HNSW is a
 second ANN algorithm (`index/hnsw.py`), saved, exposed in the CLI and benchmarked against brute force (section 12).
@@ -548,6 +553,8 @@ sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # section 
 .venv/bin/python -m bench.pq_quantizer              # section 13 (about 7 minutes)
 sh bench/run_day12_sweeps.sh && .venv/bin/python -m bench.plot_ivfpq   # section 14 (about 15 minutes)
 .venv/bin/python -m bench.dynamic                   # section 15 (about 4 minutes: the HNSW builds dominate)
+.venv/bin/python -m bench.parallel --tag default    # section 16.2 (about 4 minutes); repeat with VECLIB_MAXIMUM_THREADS=1 ... --tag blas1
+.venv/bin/python -m bench.large                     # section 16.3 (about 3 minutes, peak memory about 1.6 GB)
 .venv/bin/python -m bench.optimise --compare        # section 8.3 (needs both --label before and after runs on disk)
 .venv/bin/python -m app.ingest && .venv/bin/python -m app evaluate --text-queries   # section 7 (downloads the dataset and model)
 ```
@@ -1045,3 +1052,111 @@ they already are; the line was removed), and two real gaps that I closed with te
 which did not change any assignment on well-separated clusters, so it still passed; six orders of magnitude does), and IVF-PQ filtering that misaligned the per-list lookup
 tables (hidden because my first tests re-ranked every candidate exactly, so approximate scores never mattered). While wiring this in, `test_hnsw.py`'s spy on `_search_layer`
 needed the new optional argument in its signature, and `info` had to keep its original output text (`vectors=N dim=D ...`), which an existing test pins down.
+
+
+## 16. Parallel queries and a 1,000,000-vector benchmark (Day 14)
+
+### 16.1 How it works
+
+`parallel_search(index, queries, k, workers, mask, chunk)` (`parallel.py`) cuts the query batch into chunks, runs `index.search`
+on each chunk in a `ThreadPoolExecutor`, and stacks the answers back in query order. It returns the same rows as
+`index.search(queries, k, mask)` (tested for all four indexes, several worker counts and chunk sizes, with masks and deletions);
+the distances agree to float32 rounding (about 4e-6), because a smaller chunk reaches the matrix multiply with a different shape
+and BLAS then sums in a different order. Searches only read the index, so concurrent searches are safe (tested with six
+threads hammering one index repeatedly). Adding, deleting or syncing while a search runs is not.
+
+Threads do not run Python code at the same time (the GIL), so they can only overlap the parts where NumPy releases it: matrix
+multiplies, sorts, partitions. The per-query Python code of IVF and IVF-PQ and the whole graph walk of HNSW stay serialised. That is
+why this is measured instead of assumed (16.2).
+
+`FlatIndex` also got a cap on the block it scores at once (`MAX_CELLS` = 2^26 query-vector pairs, so at most 256 MB of float32
+distances). Below 262,144 vectors nothing changes (`QUERY_BLOCK` = 256 rules, tested); at 1,000,000 vectors a block is 67
+queries instead of 256, which would have needed about 1 GB of distances and 2 GB of indices.
+
+### 16.2 Threads: measurements (`python -m bench.parallel`, results in `bench/results/parallel_default.json` / `.csv` and `parallel_blas1.json`)
+
+1,000 queries, K = 10, D = 128, Euclidean; 100,000 vectors for Flat, IVF (`nlist` 256, `nprobe` 8) and IVF-PQ (`nlist` 256, M = 16,
+`nprobe` 8, `rerank` 100), 10,000 for HNSW (M 16, `ef_search` 50). Throughput in queries per second, median of 3 passes. Every
+threaded answer was compared with the serial one: all rows identical. The number that matters is the last column, threaded
+against the **same chunks run one after another**, because chunking alone changes the speed of IVF: 1,000 queries in one call
+ran at 21,771 qps, in chunks of 250 at 14,054, in chunks of 125 at 9,115, one at a time at 7,471 (a separate check, not stored; IVF's
+batch path shares work among the queries of a call). Comparing with the whole batch would have blamed the threads for that.
+
+Default BLAS threading (the second run, with `VECLIB_MAXIMUM_THREADS=1`, agrees within about 5% for IVF and IVF-PQ and within 13% for HNSW, and is stored in `parallel_blas1.json`):
+
+| Index | serial, whole batch | serial, one query per call | threads: 2 / 4 / 8 workers, threaded qps (x the same chunks serial) | one query per task: 2 / 4 / 8 (x serial one-per-call) |
+|---|---|---|---|---|
+| Flat | 1,240 | 335 | 1,923 (1.69x) / 1,276 (1.07x) / 2,015 (1.62x) | 513 (1.53x) / 703 (2.09x) / 633 (1.89x) |
+| IVF-Flat | 20,901 | 7,264 | 25,100 (1.39x) / 11,158 (0.85x) / 5,863 (0.67x) | 7,016 (0.97x) / 5,599 (0.77x) / 4,346 (0.60x) |
+| IVF-PQ | 2,063 | 1,916 | 2,536 (1.25x) / 1,860 (0.90x) / 1,427 (0.69x) | 2,112 (1.10x) / 1,584 (0.83x) / 1,305 (0.68x) |
+| HNSW (10,000 vectors) | 1,786 | 1,588 | 1,365 (0.77x) / 1,336 (0.75x) / 1,166 (0.65x) | 1,308 (0.82x) / 1,309 (0.82x) / 1,288 (0.81x) |
+
+### 16.3 What the thread measurements show
+
+- **Two workers help IVF and IVF-PQ a little; more workers hurt.** Against the same chunks run serially: IVF 1.37-1.39x and IVF-PQ 1.21-1.25x at 2
+  workers (both runs), 0.79-0.85x and 0.90-0.93x at 4, 0.65-0.67x and 0.68-0.69x at 8. Against the whole batch run serially, the best threaded IVF
+  figure is 25,100 against 20,901 qps (1.2x). So for these indexes the honest headline is "about 1.2x at best", not a scaling curve.
+- **HNSW gets slower with threads, at every worker count (0.65-0.82x in both runs).** Its search is Python from start to end, so
+  there is little for a second thread to overlap and the threads only add contention. This is the expected effect of the GIL; I did not profile it.
+- **Flat is the only index where threads scaled, and that result is noisy.** One query per task gave 1.5-3.5x over one query per call in both runs, and splitting the batch
+  gave 1.07-2.3x over serial chunks, but not monotonically in the worker count (4 workers was slower than 2 and 8 in the default run) and the
+  numbers moved by tens of percent between runs (earlier runs of this script, not stored, gave 2,086 / 1,723 / 3,153 and 2,315 / 1,298 / 1,377 for the three split settings; the stored run has 1,923 / 1,276 / 2,015). With BLAS limited to one thread, single-query Flat was 185 qps against 335, so the BLAS library does use several threads for it, and
+  Python threads on top compete with them. The trend is "more throughput than serial, by an amount I cannot pin down".
+- **Threads are not a way to make one query faster.** Everything here is throughput for a batch; per-query latency was not reduced.
+- **Why IVF and IVF-PQ lose beyond two workers is a hypothesis:** most of the per-query work is short Python and NumPy calls that need the GIL, so more
+  threads mostly wait for each other. It was not profiled, and processes instead of threads were not tried (they would avoid the GIL at the cost of
+  copying or sharing the index between processes).
+- **Limits of the evidence:** one machine (8 cores, Apple silicon, Accelerate BLAS), one dataset per size, HNSW only at 10,000 vectors, one query batch size.
+
+### 16.4 1,000,000 vectors (`python -m bench.large`, results in `bench/results/large_1000000.json` / `.csv`)
+
+D = 128, Euclidean, K = 10, 200 queries, 100 cluster centres with spread 1 (the `overlapping` recipe), generated in float32 chunks, so it is **not the same random
+stream** as the sweeps of section 6 and only the trend is comparable. The machine has 8 GB; the process's peak resident memory over the whole run was 1,614 MB. HNSW was not run: its
+pure-Python build took 152-468 s at 100,000 vectors (section 12), so 1,000,000 would take hours (an extrapolation, not a measurement).
+
+Brute force: 30.14 ms per query (vectors 488 MB). IVF-Flat (`nlist` 1024): build 4.4 s, index 500 MB (it includes the list-ordered copy of the vectors, so total memory is 989 MB).
+
+| IVF-Flat `nprobe` | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| recall@10 | 0.260 | 0.444 | 0.721 | 0.966 | 1.000 | 1.000 | 1.000 |
+| ms per query | 0.093 | 0.145 | 0.226 | 0.338 | 0.551 | 1.183 | 2.712 |
+| speedup | 325.7x | 207.6x | 133.3x | 89.3x | 54.7x | 25.5x | 11.1x |
+
+IVF-PQ (`nlist` 1024, 8-bit codes): M = 16 build 17.4 s, index 19.7 MB (4.0% of the vectors); M = 32 build 27.0 s, index 35.0 MB (7.2%). Recall@10 / speedup, by `nprobe` and `rerank`:
+
+| | rerank 0 | 100 | 500 | 2000 |
+|---|---|---|---|---|
+| M 16, nprobe 8 | 0.194 / 29.1x | 0.608 / 28.1x | 0.891 / 26.3x | 0.962 / 20.7x |
+| M 16, nprobe 16 | 0.197 / 17.3x | 0.622 / 17.2x | 0.917 / 16.5x | 0.995 / 14.4x |
+| M 32, nprobe 8 | 0.490 / 16.6x | 0.945 / 16.6x | 0.966 / 14.4x | 0.966 / 12.9x |
+| M 32, nprobe 16 | 0.500 / 9.7x | 0.977 / 9.6x | 1.000 / 9.1x | 1.000 / 8.4x |
+
+Best speedup at recall >= 0.95: IVF-Flat 89.3x (`nprobe` 8, recall 0.966); IVF-PQ M = 16 20.7x (`nprobe` 8, `rerank` 2000, recall 0.962); IVF-PQ M = 32 14.4x (`nprobe` 8, `rerank` 500, recall 0.966).
+
+### 16.5 What the 1,000,000-vector results show
+
+- **Memory allowed it.** All of it fits: brute force, IVF-Flat and IVF-PQ ran in one process with a peak of 1.6 GB, after the block cap in `FlatIndex` (without it a 256-query block of the ground-truth step would need about 3 GB for its distance and index arrays, computed from the array sizes, not measured).
+- **IVF-Flat's advantage grew with size in this data:** 89.3x at recall 0.966 against 37-40x at 100,000 vectors (section 6, different generator and a smaller `nlist`, so the trend is
+  the claim, not the ratio). Its recall saturates at `nprobe` 16 because the data has only 100 clusters, spread over about 10 lists each.
+- **IVF-PQ needs a much bigger re-rank list at this size.** Re-ranking 100 candidates, enough at 100,000 vectors (section 14), gave 0.608-0.622 for M = 16 here; 2,000 gave 0.962-0.995.
+  With M = 16, recall without re-ranking stops at 0.197 from `nprobe` 16 upward: probing more lists cannot fix what the codes cannot distinguish. M = 32 reached 0.945-0.977 with 100 re-ranked candidates.
+  This fills the gap noted on Day 12 (re-ranking above 100 and M above 32 were not swept there; M above 32 still is not).
+- **The trade is the same as at 100,000:** the IVF-PQ index is 19.7-35.0 MB against 500 MB for IVF-Flat, but that IVF-Flat figure is mostly its optional copy of the vectors
+  (`list_copy`; with `list_copy=False` it would be far smaller, not measured at this size), and re-ranking reads the full vectors (488 MB) anyway, so the saving is real only
+  for the approximate mode, which is too inaccurate here. IVF-PQ is also 4.3-6.2x slower than IVF-Flat at the recall floor of 0.95.
+- **Noise:** the first complete run of this script (same code, smaller re-rank grid, overwritten by the run above) gave 98.9x for IVF-Flat at `nprobe` 8; this run gave 89.3x. 3 of the 64 rows had passes
+  differing by more than 50%. One dataset, one query set of 200, one machine.
+
+### 16.6 Tests (`tests/test_parallel.py`, 36 tests; `tests/test_bench_large.py`, 4 tests)
+
+`parallel_search`: the same rows as serial search for all four indexes across 1-8 workers and several chunk sizes, with distances equal to float32 tolerance; masks and deletions
+reach every chunk; a single query and more workers than queries; argument validation (workers, chunk, wrong query shape, unbuilt index); two searches really inside `index.search`
+at the same moment (a barrier that a one-thread run would time out on); an exception in a worker reaches the caller; repeated six-thread runs on one index return the same answer.
+`FlatIndex`: the block is bounded by `MAX_CELLS` with the answers unchanged, never below one query, and unchanged (256) for normal sizes. Benchmark scripts on tiny inputs: chunked
+generation (ids, dtype, seed), the whole `bench.large` run (row counts, `nprobe` above `nlist` skipped, re-ranking strictly improves recall on coarse codes, speedup is the
+brute-force latency divided by the row's own), and the row structure of `bench.parallel` including each threaded row's serial baseline.
+Eighteen deliberate breakages in a scratch copy: sixteen caught at once; two survived and are now covered: a benchmark that computed speedup against the wrong baseline, and one that
+ignored `rerank` (my first smoke test only asserted that re-ranking did not lower recall, which holds when it is silently off). Two of my own results needed correcting before they
+went into this section: the first IVF table blamed threads for a slowdown that chunking alone causes (hence the serial-chunks baseline), and a row labelled "one worker, one query per task"
+actually ran the whole batch because `parallel_search` shortcuts a single worker to a plain call (so those rows were removed).
+

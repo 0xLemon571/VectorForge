@@ -12,6 +12,10 @@ from vectorforge.topk import smallest_k
 class FlatIndex(Index):
     # Process queries in blocks so the (block, N) distance matrix stays bounded.
     QUERY_BLOCK = 256
+    # ...and at most this many (query, vector) cells at a time, so a huge store does not make the block
+    # matrix (and the int64 index array argpartition makes from it) huge: 256 queries x 1,000,000 vectors
+    # would be 1 GB of distances plus 2 GB of indices. Below ~262,000 vectors the limit is not reached.
+    MAX_CELLS = 2 ** 26
 
     def build(self, store: VectorStore) -> "FlatIndex":
         self.store = store
@@ -33,8 +37,9 @@ class FlatIndex(Index):
 
     def _search_rows(self, queries, vectors, k):
         rows, dists = [], []
-        for start in range(0, len(queries), self.QUERY_BLOCK):
-            block = queries[start : start + self.QUERY_BLOCK]
+        step = max(1, min(self.QUERY_BLOCK, self.MAX_CELLS // max(len(vectors), 1)))
+        for start in range(0, len(queries), step):
+            block = queries[start : start + step]
             r, d = smallest_k(self.metric(block, vectors), k)
             rows.append(r)
             dists.append(d)

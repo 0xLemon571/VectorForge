@@ -21,6 +21,7 @@ indexes so that trade-off can be measured.
 - `IVFPQIndex`: inverted file over product-quantized residuals, with optional exact re-ranking; the index is 4-8% of the vector memory at 100,000 vectors, but without re-ranking recall stays at or below 0.60 (`DESIGN.md` section 14)
 - Configurable top-K; save/load to a single `.npz` file (all four indexes)
 - Metadata filtering (`where={"lang": "en"}`), deletion (tombstones) and incremental insert (`sync()`) for all four indexes, wrapped by `Collection`
+- `parallel_search`: a query batch on several threads (measured: about 1.2x at best for IVF / IVF-PQ with two workers, slower for HNSW; `DESIGN.md` section 16)
 - CLI: `build`, `search`, `add`, `delete`, `info`
 
 Scope: three ANN indexes, IVF-Flat, HNSW and IVF-PQ. Rows added after the build are indexed without retraining, which
@@ -70,6 +71,7 @@ Insert, delete and filter (`DESIGN.md` section 15):
 ```python
 from vectorforge.collection import Collection
 from vectorforge.index import IVFIndex
+from vectorforge.parallel import parallel_search
 
 c = Collection(dim=128, index=IVFIndex("cosine", nlist=64, nprobe=8))
 c.add(ids, vectors, metadata=[{"lang": "en", "year": 2024}, ...])   # metadata: one dict (or None) per vector
@@ -78,6 +80,7 @@ c.add(more_ids, more_vectors)                                       # later batc
 c.delete(["doc-17"])                                                # never returned again; space is not reclaimed
 c.search(query, k=5, where={"lang": "en", "year": lambda y: y >= 2020})   # [[(id, distance), ...]]
 c.save("index.npz"); c = Collection.load("index.npz")
+rows, dists = parallel_search(c.index, queries, k=10, workers=2)     # many queries at once, on two threads
 ```
 
 CLI (vectors come from a `.npy` array of shape `(n, D)`):
@@ -148,6 +151,16 @@ sh bench/run_day12_sweeps.sh && .venv/bin/python -m bench.plot_ivfpq   # writes 
 
 At 100,000 vectors IVF-PQ is 5-6x faster than brute force at recall >= 0.95 (IVF-Flat: 37-40x) with a 3.7 MB index, but that needs
 re-ranking, which reads the full vectors; see `DESIGN.md` section 14.
+
+Threads and 1,000,000 vectors (`DESIGN.md` section 16):
+
+```bash
+.venv/bin/python -m bench.parallel --tag default    # threaded query throughput, about 4 minutes
+.venv/bin/python -m bench.large                     # brute force, IVF-Flat and IVF-PQ at 1,000,000 x 128; about 3 minutes, peak memory about 1.6 GB
+```
+
+At 1,000,000 vectors IVF-Flat was 89x faster than brute force at recall 0.966 (30.1 ms against 0.34 ms per query); IVF-PQ needed re-ranking 500-2,000 candidates to pass 0.95 and was 14-21x faster.
+Threads gave IVF and IVF-PQ at most about 1.2x (two workers) and made HNSW slower.
 
 Filtering, deletion and insert (about 4 minutes; 10,000 vectors):
 
