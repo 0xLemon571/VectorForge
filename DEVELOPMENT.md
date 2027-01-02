@@ -16,6 +16,7 @@ python3 -m venv .venv
 .venv/bin/python -m bench.dynamic                          # filtered search, deletion, incremental insert (about 4 min)
 .venv/bin/python -m bench.parallel --tag default           # threaded query throughput (about 4 min; add VECLIB_MAXIMUM_THREADS=1 and --tag blas1 for the second run)
 .venv/bin/python -m bench.large                            # 1,000,000-vector benchmark: flat, IVF, IVF-PQ (about 3 min, ~1.6 GB RAM)
+.venv/bin/python -m bench.compare                          # IVF-Flat / IVF-PQ / HNSW side by side from the stored sweeps (seconds)
 sh bench/run_day10_sweeps.sh && .venv/bin/python -m bench.plot_hnsw   # HNSW sweeps (long: the 100k builds take minutes) and plots
 .venv/bin/python -m bench.hnsw_baseline                   # HNSW recall vs ef_search and graph reachability (diagnostic)
 .venv/bin/python -m bench.optimise --label after          # before/after timings (see --help); --compare prints the table

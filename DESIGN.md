@@ -46,9 +46,9 @@ vectorforge/        library package
     hnsw.py         HNSWIndex (depends on base, metrics, store)
 app/                semantic-search application (corpus, embedder, ingest, search, evaluate, __main__); needs
                     requirements.txt; derived files go to app/data/ (git-ignored)
-tests/              pytest suites: test_core, test_dynamic, test_bench_dynamic, test_parallel, test_bench_large, test_ivf, test_optimisations, test_hnsw, test_hnsw_integration, test_list_copy, test_persistence, test_cli, test_bench,
+tests/              pytest suites: test_core, test_dynamic, test_bench_dynamic, test_parallel, test_bench_large, test_compare, test_integration_all, test_ivf, test_optimisations, test_hnsw, test_hnsw_integration, test_list_copy, test_persistence, test_cli, test_bench,
                     test_plot, test_app, test_app_search (app_helpers.py holds the fake embedder they share)
-bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py, optimise.py, hnsw_baseline.py, dynamic.py);
+bench/              benchmark harness (datasets.py, evaluate.py, run.py, plot.py, overhead.py, optimise.py, hnsw_baseline.py, dynamic.py, compare.py);
                     run_day3_sweeps.sh reproduces results/ (json/csv per sweep, plots/, summary.md);
                     results/before_optimisation/ keeps the earlier sweep outputs
 reports/            daily study reports (not part of the library)
@@ -75,6 +75,7 @@ reports/            daily study reports (not part of the library)
 | `bench/dynamic.py` | Day 13 measurements: filtered search, deletion, incremental insert (`results/dynamic.json` / `.csv`) |
 | `bench/parallel.py` | Day 14: throughput of threaded query batches against the serial runs they must be compared with (`results/parallel_<tag>.json` / `.csv`) |
 | `bench/large.py` | Day 14: the 1,000,000-vector benchmark for brute force, IVF and IVF-PQ, data generated in chunks (`results/large_1000000.json` / `.csv`) |
+| `bench/compare.py` | Day 15: IVF-Flat, IVF-PQ and HNSW side by side from the stored sweeps (`plots/compare_*.png`, `summary_compare.md`); measures nothing itself |
 | `bench/run_day10_sweeps.sh` | Reproduces the HNSW sweeps |
 | `bench/list_copy.py` | Memory/latency of IVF with and without the list-ordered copy |
 | `bench/plot.py` | Plots and `summary.md` generated from the result files |
@@ -309,7 +310,8 @@ Memory (bytes):
   `heuristic=False` the graph can leave nodes unreachable (section 11). The random generator is not saved (it is re-seeded on
   load), so vectors inserted into a LOADED index draw different levels than they would have in the original process; the
   graph is valid, but it is not the graph a single uninterrupted run would have produced. Deleted nodes stay in the graph as
-  waypoints. A selective filter makes a search walk much of the graph (section 15.1).
+  waypoints. A selective filter makes a search walk much of the graph (section 15.1). With the `dot` metric the graph leaves 1.5-21% of the nodes unreachable from the entry point
+  (9-20 of 600, 330-420 of 2,000; none for Euclidean or cosine), which unfiltered search does not notice but a filter can expose (section 17.3).
 - **IVF-PQ** (section 14): without re-ranking its recall stays at or below 0.60 at 100,000 vectors; with re-ranking it needs the full vectors in memory, so its memory saving is real only for the approximate mode. It is slower than IVF-Flat at every size tested. Re-ranking values above 100 and `nbits` other than 8 were not benchmarked. The combined memory-versus-accuracy plots are `plots/ivfpq_memory_vs_recall_<N>.png`
   (IVF-Flat's index is about as large as the vectors, 102-109%, whatever the setting; HNSW's is 20-80% depending on M).
 
@@ -516,7 +518,7 @@ Each timing is a median of repeated passes on one run; differences under roughly
 ## 9. Requirements coverage
 
 How each project requirement maps to code, a test and a recorded result. "Test" names the file that
-checks it (`pytest` runs all of them: 93 tests at the time of writing).
+checks it (`pytest` runs all of them: 342 tests when this was last updated, Day 15).
 
 | Requirement | Where | Test | Recorded evidence |
 |---|---|---|---|
@@ -527,8 +529,8 @@ checks it (`pytest` runs all of them: 93 tests at the time of writing).
 | FR5 configurable top-K | `k` argument on every `search`; `-k` on the CLI; `topk.py` | `test_core.py`, `test_ivf.py`, `test_cli.py` | - |
 | FR6 bulk insert and index build | `VectorStore.add_batch`, `Index.build(store)`, `build` CLI command; later inserts through `Index.sync()`, `Collection.add`, `add` CLI command | `test_core.py`, `test_cli.py`, `test_dynamic.py` | build times in section 6 and 8; insert in section 15.2 |
 | FR7 save and load | `persistence.py` (`.npz`, no pickle, atomic write) for Flat, IVF, HNSW and IVF-PQ | `test_persistence.py`, `test_hnsw_integration.py`, `test_ivfpq.py` (identical graph and results after a round trip; layout rebuilt on load in `test_optimisations.py`) | - |
-| FR8 CLI / API / library | `python -m vectorforge {build,search,add,delete,info}`; the Python API in the README; `python -m app` | `test_cli.py`, `test_hnsw_integration.py`, `test_app_search.py` | README usage examples were run as written |
-| FR9 benchmark ANN against brute force | `bench/` | `test_bench.py`, `test_plot.py`, `test_hnsw_integration.py` | sections 6 and 12: 1k / 10k / 100k vectors, D = 128, recall@10, latency, build time, memory, speedup, nlist/nprobe and M/ef_construction/ef_search sweeps, plots |
+| FR8 CLI / API / library | `python -m vectorforge {build,search,add,delete,info}`; the Python API in the README; `python -m app` | `test_cli.py`, `test_hnsw_integration.py`, `test_app_search.py`, `test_integration_all.py` (runs the README's Python and CLI examples as written) | section 17.4 |
+| FR9 benchmark ANN against brute force | `bench/` | `test_bench.py`, `test_plot.py`, `test_hnsw_integration.py` | sections 6, 12, 14 and 17: 1k / 10k / 100k vectors, D = 128, recall@10, latency, build time, memory, speedup, nlist/nprobe, M/ef_construction/ef_search and M/rerank sweeps, plots; the three ANN indexes side by side in section 17 |
 | FR10 practical application | `app/` semantic search over 20 Newsgroups | `test_app.py`, `test_app_search.py` (fake embedder, no torch needed) | section 7 (held-out recall and latency on real embeddings) |
 
 Library restriction: `vectorforge/` imports only NumPy and the standard library, and a search of
@@ -542,7 +544,8 @@ benchmark (brute force, IVF and IVF-PQ; section 16) uses one synthetic dataset; 
 batches exist and were measured (section 16). Dynamic insert/delete and metadata filtering exist for all four indexes
 (section 15), measured at 10,000 vectors only. Product quantization is a
 quantizer (section 13) and a searchable, saved IVF-PQ index (section 14). HNSW is a
-second ANN algorithm (`index/hnsw.py`), saved, exposed in the CLI and benchmarked against brute force (section 12).
+second ANN algorithm (`index/hnsw.py`), saved, exposed in the CLI and benchmarked against brute force (section 12). All three ANN indexes are compared
+side by side, and the whole life cycle is tested end to end, in section 17.
 
 ## 10. Reproducing the results
 
@@ -555,6 +558,7 @@ sh bench/run_day12_sweeps.sh && .venv/bin/python -m bench.plot_ivfpq   # section
 .venv/bin/python -m bench.dynamic                   # section 15 (about 4 minutes: the HNSW builds dominate)
 .venv/bin/python -m bench.parallel --tag default    # section 16.2 (about 4 minutes); repeat with VECLIB_MAXIMUM_THREADS=1 ... --tag blas1
 .venv/bin/python -m bench.large                     # section 16.3 (about 3 minutes, peak memory about 1.6 GB)
+.venv/bin/python -m bench.compare                   # section 17 (seconds; re-plots and re-summarises the stored sweeps, measures nothing)
 .venv/bin/python -m bench.optimise --compare        # section 8.3 (needs both --label before and after runs on disk)
 .venv/bin/python -m app.ingest && .venv/bin/python -m app evaluate --text-queries   # section 7 (downloads the dataset and model)
 ```
@@ -896,8 +900,9 @@ encoding being more accurate, but the two differ in two ways (residuals and list
   clustered; 5.15x vs 3.51x overlapping) while building in 9-19 s instead of 152-468 s. Why it is slower than IVF-Flat is not
   profiled; a likely factor is per-query NumPy overhead (list concatenation, building one table per probed list, the gather over
   candidates x M), the same kind of cost as in section 12.
-- **Hard data stays hard**: on gaussian data no IVF-PQ setting reached 0.95 at 10,000 or 100,000 vectors with `rerank` <= 100, and at
-  100,000 the highest recall was 0.633. A larger `rerank` or `nprobe` might change that; not measured.
+- **Hard data stays hard**: on gaussian data exactly one IVF-PQ setting reached 0.95 at 10,000 vectors (nlist 32, M 32, nprobe 32 = every list, `rerank` 100: recall 0.978, but
+  0.12x, eight times slower than brute force), and none did at 100,000 with `rerank` <= 100, where the highest recall was 0.633. (This sentence first said none at 10,000 either;
+  the Day 15 comparison in section 17 found the one row.) A larger `rerank` or `nprobe` might change the 100,000 result; not measured.
 - **Smaller N does not suit PQ**: at 1,000 vectors the best setting is slower than brute force (0.44x), and 256 centroids per
   subspace nearly memorise 1,000 vectors, so the recall numbers there say little about PQ at scale.
 - **Monotonicity**: recall never decreased when `rerank` was raised (0 of 372 groups). It dipped by at most 0.001 (2 of 2,000
@@ -1160,3 +1165,75 @@ ignored `rerank` (my first smoke test only asserted that re-ranking did not lowe
 went into this section: the first IVF table blamed threads for a slowdown that chunking alone causes (hence the serial-chunks baseline), and a row labelled "one worker, one query per task"
 actually ran the whole batch because `parallel_search` shortcuts a single worker to a plain call (so those rows were removed).
 
+
+## 17. All three ANN indexes side by side, and an end-to-end regression pass (Day 15)
+
+### 17.1 What was added
+
+`bench/compare.py` reads the sweeps that already exist (`ivf_*.json`, `ivfpq_*.json`, `hnsw_*.json`) and draws the three ANN indexes on the same axes; it measures nothing itself, so
+every number below is one of the Day 3-12 measurements read a second way (the 100,000-vector values agree with sections 6.1, 12.1 and 14.2). Outputs, all in `bench/results/`:
+`plots/compare_recall_vs_latency_<N>.png` (for each index, the best recall reachable at each latency), `plots/compare_speedup_vs_n.png` (best speedup at recall >= 0.95 against N),
+`plots/compare_cost_<kind>.png` (build time and index size of each index's fastest setting at recall >= 0.95, N = 100,000) and `summary_compare.md` (every dataset, size and
+recall floor of 0.90 / 0.95 / 0.99, with the chosen setting). Each sweep file carries its own brute-force measurement, so a ratio between two indexes carries the timing noise of both
+(section 6.4: differences below about 20-30% are not meaningful).
+
+### 17.2 What the comparison shows (N = 100,000, D = 128, Euclidean, K = 10, 200 queries, best setting in each grid with recall@10 >= 0.95)
+
+| Data | Brute force | IVF-Flat | IVF-PQ (with re-rank) | HNSW |
+|---|---|---|---|---|
+| clustered | 3.199 ms | 40.18x; build 0.94 s; index 50.00 MB | 6.04x; build 17.15 s; 3.69 MB | 6.65x; build 225.47 s; 38.83 MB |
+| overlapping | 2.951 ms | 37.19x; build 0.79 s; index 50.00 MB | 5.15x; build 19.09 s; 3.69 MB | 3.51x; build 240.09 s; 38.82 MB |
+| gaussian | 3.056 ms | 0.99x (no faster than brute force) | none reached 0.95 | none reached 0.95 |
+
+"Index MB" excludes the stored vectors (48.8 MB); IVF-Flat's includes its optional list-ordered copy, and an IVF-PQ setting with `rerank` > 0 also reads the full vectors at query time,
+so its 3.69 MB is a saving only if the vectors are kept elsewhere (for example on disk).
+
+- **IVF-Flat is the fastest and the cheapest to build in every one of the 27 (dataset, size, recall floor) cells of the stored sweeps** (checked by script), in this implementation. The gap over HNSW and IVF-PQ grows with N
+  (clustered data, recall >= 0.95: IVF-Flat 1.74x / 7.19x / 40.18x at 1,000 / 10,000 / 100,000, IVF-PQ 0.44x / 2.34x / 6.04x, HNSW 0.37x / 1.51x / 6.65x).
+  The ordering comes from this code: HNSW's insert and search are Python loops (section 12), so it says nothing about HNSW in a compiled implementation.
+- **HNSW and IVF-PQ end up close to each other** (6.65x against 6.04x on clustered data, 3.51x against 5.15x on overlapping); which is ahead changes with the dataset, and the
+  difference on clustered data is inside the noise. Their costs differ much more than their speed: HNSW builds in 225-240 s and keeps 39 MB of links, IVF-PQ builds in 17-19 s and
+  keeps 3.7 MB of codes (plus the full vectors if it re-ranks).
+- **Structureless data defeats every index here.** On Gaussian vectors IVF-Flat only matches brute force (0.99x at 100,000, 1.05x at 10,000), IVF-PQ and HNSW reach 0.95 only at
+  1,000 and 10,000 vectors, where they are 7-8x slower than brute force at 10,000 (0.12x and 0.15x), and neither reaches 0.95 at 100,000 in any tested setting (section 12.2, section 14.3).
+- **Limits of this comparison:** three synthetic datasets, one seed, 200 queries; the grids differ (IVF: nlist 64-512 x nprobe 1-64, IVF-PQ: the same plus M and rerank, HNSW: M 16 / 32,
+  ef_construction 50-200 and ef_search 10-200), so "best in its grid" is not "best possible"; section 7's real embeddings and section 16.4's 1,000,000-vector data are not in these plots
+  (at 1,000,000 vectors the same ordering held: IVF-Flat 89.3x, IVF-PQ 14-21x at recall >= 0.95, HNSW not run).
+
+### 17.3 Finding: HNSW with the `dot` metric leaves nodes unreachable
+
+Found by the end-to-end test in 17.4 (one query in ten returned a wrong hit when a filter was combined with `dot`). Walking the bottom layer from the entry point along the stored links,
+on clustered 16-D data with the test's parameters (M = 8, ef_construction = 100):
+
+| n | unreachable nodes, Euclidean | cosine | dot |
+|---|---|---|---|
+| 600 (seeds 0, 1, 2) | 0, 0, 0 | 0, 0, 0 | 20, 13, 9 |
+| 2,000 (seeds 0, 1) | 0, 0 | 0, 0 | 422, 329 |
+
+With `dot` no vector is its own nearest neighbour, and the links the construction heuristic keeps point toward large-norm vectors; a node that is nobody's preferred neighbour ends up
+with no link into it. That explanation is a hypothesis: I checked that the unreachable nodes are not systematically smaller (mean norm 11.84 against 12.05 for all nodes) and that the plain
+rule (`heuristic=False`) is worse (707 of 2,000), but I did not test the link-direction explanation directly. The practical effect, measured on 100 queries at n = 2,000: recall@10 against
+exact dot-product search is 1.000 at `ef_search` 50, 200 and 700, and none of the true top-10 hits was an unreachable node. Unfiltered search is therefore unaffected, because the nodes that
+are never reached are the ones that are never near the top of a maximum-inner-product ranking. A filter changes that: with a filter keeping a third of the rows, recall@10 was 0.993-1.000
+over four seeds (100 queries each, n = 600), against exactly 1.000 for Euclidean and cosine in the same runs. Nothing was changed in the code: a fix would be an
+architectural choice (for example indexing `dot` through the usual maximum-inner-product-to-L2 lifting, or repairing in-links after the build), which is the owner's to decide. The test
+suite pins what is true today: Euclidean and cosine graphs reach every node, unfiltered `dot` search has recall >= 0.99, and filtered `dot` search has recall >= 0.95.
+
+### 17.4 Tests (`tests/test_integration_all.py`, 29 tests; `tests/test_compare.py`, 11 tests)
+
+*End to end, against an independent brute force written in the test (float64, shares no code with the library).* For each of the four indexes and each of the three metrics (12 runs), one
+collection goes through: build on 400 vectors; search; save and load (bit-identical rows and distances); insert 200 more into the loaded copy; delete 60 rows spread over old and new;
+search with a value filter, with a predicate and a value together; save and reload (the deletions and metadata survive); the same filtered search on `parallel_search` threads (same rows as
+serial, and no deleted or filtered-out row). At every stage each query must return the exact true top-10 set, nearest first, with nothing removed or filtered out (HNSW with `dot` under a filter
+is held to a recall bound instead, section 17.3). Also: everything deleted or filtered away returns nothing for every index; a one-vector index works for Flat, IVF and HNSW, and IVF-PQ
+refuses it with a clear error (it needs at least 2^nbits training vectors); Euclidean and cosine HNSW graphs reach every node.
+*The README, as written.* The library example and the Collection example (with placeholders filled in) are executed from the text of `README.md`; the test takes every
+`python -m vectorforge ...` line from the README's CLI block (11 commands, in order) and runs it on small generated files, then reloads the saved `index.npz` to check that the
+filtered search, the `add` (the new vector is indexed, not just stored) and the `delete` are in the file and not only in the printout. If a README flag is renamed or a command is
+added, this test fails until README and code agree. The CLI's hits for a saved index also equal `load_index(...).search` for IVF, IVF-PQ and HNSW.
+*Comparison script.* `frontier` (ties, dominated points), the recall-floor rule, per-dataset and per-size selection, the summary numbers against hand-computed values (speedup, build s, index MB and
+setting all in the right columns), a missing result family or an empty folder.
+Seventeen deliberate breakages in a scratch copy (nine in the library and CLI, eight in `compare.py`): fourteen were caught at once and three survived. Two survived the first version of the README test, because it read the
+`(N live)` count a command prints rather than the file it saved: a CLI `delete` that does not save and an `add` that does not sync. The test now reloads the file; both are caught. The third survivor, in
+`compare.py` (build time and index size swapped in the table), was caught after the test asserted the whole cell. Two mistakes of mine in the first draft of the tests: a miscounted number of README
+commands (11, not 12), and an assumption that IVF-PQ can build on one vector (it cannot, by design).

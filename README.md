@@ -23,6 +23,7 @@ indexes so that trade-off can be measured.
 - Metadata filtering (`where={"lang": "en"}`), deletion (tombstones) and incremental insert (`sync()`) for all four indexes, wrapped by `Collection`
 - `parallel_search`: a query batch on several threads (measured: about 1.2x at best for IVF / IVF-PQ with two workers, slower for HNSW; `DESIGN.md` section 16)
 - CLI: `build`, `search`, `add`, `delete`, `info`
+- `bench.compare`: the three ANN indexes side by side from the stored sweeps (plots and a summary table; `DESIGN.md` section 17)
 
 Scope: three ANN indexes, IVF-Flat, HNSW and IVF-PQ. Rows added after the build are indexed without retraining, which
 works well for data like the original and badly for data from a new distribution (`DESIGN.md` section 15). Known limits and their measured effects are listed in `DESIGN.md` section 5.
@@ -151,6 +152,14 @@ sh bench/run_day12_sweeps.sh && .venv/bin/python -m bench.plot_ivfpq   # writes 
 
 At 100,000 vectors IVF-PQ is 5-6x faster than brute force at recall >= 0.95 (IVF-Flat: 37-40x) with a 3.7 MB index, but that needs
 re-ranking, which reads the full vectors; see `DESIGN.md` section 14.
+
+All three ANN indexes side by side (re-plots the stored sweeps, takes seconds, measures nothing new):
+
+```bash
+.venv/bin/python -m bench.compare     # bench/results/summary_compare.md and plots/compare_*.png
+```
+
+At 100,000 vectors and recall@10 >= 0.95 on clustered data: IVF-Flat 40.2x faster than brute force (build 0.9 s), HNSW 6.7x (build 225 s), IVF-PQ 6.0x (build 17 s, 3.7 MB index but it re-ranks from the full vectors); on Gaussian data only IVF-Flat matches brute force (0.99x). HNSW with the `dot` metric leaves some graph nodes unreachable, which a filter can expose (`DESIGN.md` section 17.3).
 
 Threads and 1,000,000 vectors (`DESIGN.md` section 16):
 
